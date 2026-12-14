@@ -50,3 +50,16 @@ def test_running_mean_identity() -> None:
         "std_level": None,
         "running_window": 128,
     }
+
+
+def test_ri_tbrm_identity() -> None:
+    config = load("phase2_hard_ri_tbrm.yaml")
+    assert config["gconfig"]["n_samples"] == 1
+    assert "critic" not in config
+    assert config["actor"]["ri_tbrm"]["enabled"] is True
+    assert config["actor"]["ri_tbrm"]["value_checkpoint"].endswith("value.pt")
+    assert config["actor"]["kl_ctl"] > 0
+    assert config["actor"]["rejection_sampling"] is None
+    assert config["actor"]["adv_norm"] is None
+    assert config["actor"]["reward_norm"] is None
+    assert config["ref"]["temperature"] == "${actor.temperature}"

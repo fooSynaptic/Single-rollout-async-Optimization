@@ -33,7 +33,9 @@ def test_dis_masks_out_of_band_tokens() -> None:
             level="token",
             metric="ratio",
             action="mask",
-            lower=0.3,
+            # 0.5 is below the lower bound and 7.0 is above the upper bound;
+            # 1.0 is the only in-band token.
+            lower=0.6,
             upper=5.0,
         ),
     )

@@ -6,14 +6,19 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 AREAL_REPO="${AREAL_REPO:-https://github.com/inclusionAI/AReaL.git}"
 AREAL_COMMIT="${AREAL_COMMIT:-3cf0dfbd2b0fbeabd6977184980e189d1567747a}"
 AREAL_ROOT="${AREAL_ROOT:-$ROOT/vendor/AReaL}"
-PATCH="$ROOT/patches/areal-sao.patch"
+PATCHES=(
+  "$ROOT/patches/areal-sao.patch"
+  "$ROOT/patches/areal-ri-tbrm-fixes.patch"
+)
 INSTALL="${INSTALL:-0}"
 INFERENCE_BACKEND="${INFERENCE_BACKEND:-vllm}"
 
-if [[ ! -f "$PATCH" ]]; then
-  echo "missing patch: $PATCH" >&2
-  exit 1
-fi
+for PATCH in "${PATCHES[@]}"; do
+  if [[ ! -f "$PATCH" ]]; then
+    echo "missing patch: $PATCH" >&2
+    exit 1
+  fi
+done
 
 if [[ ! -d "$AREAL_ROOT/.git" ]]; then
   mkdir -p "$(dirname "$AREAL_ROOT")"
@@ -23,14 +28,29 @@ fi
 git -C "$AREAL_ROOT" fetch origin "$AREAL_COMMIT"
 git -C "$AREAL_ROOT" checkout --detach "$AREAL_COMMIT"
 
-if git -C "$AREAL_ROOT" apply --reverse --check "$PATCH" >/dev/null 2>&1; then
-  echo "SAO patch already applied: $AREAL_ROOT"
-elif git -C "$AREAL_ROOT" apply --check "$PATCH"; then
-  git -C "$AREAL_ROOT" apply "$PATCH"
-  echo "applied SAO patch: $PATCH"
+apply_patch() {
+  local patch="$1"
+  if git -C "$AREAL_ROOT" apply --check "$patch"; then
+    git -C "$AREAL_ROOT" apply "$patch"
+    echo "applied patch: $patch"
+  else
+    echo "patch does not apply cleanly to AReaL $AREAL_COMMIT: $patch" >&2
+    exit 1
+  fi
+}
+
+# The second patch modifies files that the first one also touches, so a plain
+# reverse-check cannot tell whether the stack is already applied.  Use stable
+# markers from each patch instead.
+if grep -q "RI-TBRM enabled" "$AREAL_ROOT/areal/trainer/ppo/actor.py"; then
+  echo "base SAO/RI-TBRM patch already applied: ${PATCHES[0]}"
 else
-  echo "patch does not apply cleanly to AReaL $AREAL_COMMIT" >&2
-  exit 1
+  apply_patch "${PATCHES[0]}"
+fi
+if grep -q "Let transformers' mask factory" "$AREAL_ROOT/areal/engine/fsdp_engine.py"; then
+  echo "packed-attention/logprob fix already applied: ${PATCHES[1]}"
+else
+  apply_patch "${PATCHES[1]}"
 fi
 
 if [[ "$INSTALL" == "1" ]]; then

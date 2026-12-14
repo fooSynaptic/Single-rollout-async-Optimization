@@ -8,8 +8,10 @@ Built on [AReaL](https://github.com/inclusionAI/AReaL). This repository packages
 ## Features
 
 - **SAO**: single-rollout (G=1) + critic (K=2) + **DIS** + skip-obs GAE — helpers in [`sao/`](sao/)
+- **RI-TBRM**: frozen offline prompt-value baseline + trajectory Bellman residual — [`sao/tbrm.py`](sao/tbrm.py), [`docs/ri-tbrm.md`](docs/ri-tbrm.md)
 - **Baselines**: GRPO, GRPO+DIS (G=8 / G=1), running-mean — configs in [`configs/`](configs/)
 - **AReaL integration**: [`patches/areal-sao.patch`](patches/areal-sao.patch) (DIS metrics, running-mean norm, critic K, sharded reward)
+- **Packed-attention logprob fix**: [`patches/areal-ri-tbrm-fixes.patch`](patches/areal-ri-tbrm-fixes.patch) fixes the rollout-vs-train logprob mismatch (see [Q7](#q7-rollout-and-training-logprobs-differ-by-orders-of-magnitude))
 - **Math RLVR**: [`scripts/prepare_math.py`](scripts/prepare_math.py) turns MATH into GSM8K-style schema; verify `\boxed{}` answers
 - **Ops**: [`scripts/preflight_gpus.sh`](scripts/preflight_gpus.sh), [`scripts/reward_workers_ctl.py`](scripts/reward_workers_ctl.py), [`scripts/monitor.py`](scripts/monitor.py)
 
@@ -21,6 +23,54 @@ Built on [AReaL](https://github.com/inclusionAI/AReaL). This repository packages
 | Critic | value model, K=2 updates (`SAO_CRITIC_K`) |
 | DIS | mask tokens outside ratio band `[0.3, 5.0]` — [`sao/dis.py`](sao/dis.py) |
 | Advantage | skip-obs GAE — [`sao/gae.py`](sao/gae.py) |
+
+### RI-TBRM value baseline
+
+The optional RI-TBRM branch replaces TBRM's learned prompt value with a frozen
+reference value plus a trainable log-partition correction:
+
+$$
+V(x)=v(x)+U_\theta(x)-U_{\text{ref}}(x),
+\qquad
+U(x)=\log\sum_y \exp\!\left(z(x,y)/T\right),
+$$
+
+where `v(x)` is a frozen offline prompt baseline and `U` is the first
+response-position log partition. The reward-scale residual is
+
+$$
+\mathcal{L}=\mathbb{E}\left[
+\left(\beta v(x)+\beta(U_\theta-U_{\text{ref}})-r+\beta\log\frac{\pi_\theta}{\pi_{\text{ref}}}\right)^2
+\right],
+$$
+
+which is the reward-unit form of `beta * (V + log pi_theta/pi_ref - r/beta)`.
+Only the current-policy logits receive gradients.
+
+Two baseline initializations are supported by
+[`scripts/fit_ri_tbrm_value.py`](scripts/fit_ri_tbrm_value.py):
+
+- `--init-mode ridge` (default): fit `sao.tbrm.PromptValueModel` on hashed
+  prompt features with target `reward / beta`.
+- `--init-mode mean_reward`: build one value per exact prompt token sequence
+  from the reference rollouts, `v(x) = mean(reward / beta)`. The per-prompt
+  table is written as a JSONL dataset (`--table-output`), and unseen prompts
+  fall back to a frozen weighted global mean.
+
+The trainer auto-detects the checkpoint kind through
+`sao.tbrm.load_prompt_value_model`; no config change is needed beyond pointing
+`actor.ri_tbrm.value_checkpoint` at the chosen `value.pt`. See
+[`docs/ri-tbrm.md`](docs/ri-tbrm.md) for the full method, code map and results.
+
+```bash
+python scripts/fit_ri_tbrm_value.py \
+  --rollouts artifacts/ri_tbrm_value/reference_rollouts.jsonl \
+  --output artifacts/ri_tbrm_value/value_mean.pt \
+  --init-mode mean_reward --table-split all --k 8 \
+  --table-output artifacts/ri_tbrm_value/value_table_k8.jsonl \
+  --backup-table-output artifacts/ri_tbrm_value/value_table_k8.backup.jsonl \
+  --metrics artifacts/ri_tbrm_value/value_mean.metrics.json
+```
 
 ## Quick start
 
@@ -34,7 +84,7 @@ export SAO_WS=${SAO_WS:-$PWD}
 pip install -e '.[dev]'
 pytest -q
 
-# 3) AReaL @ pinned commit + SAO patch
+# 3) AReaL @ pinned commit + SAO/RI-TBRM patches
 #    clone-only (patch check):
 bash scripts/bootstrap_areal.sh
 #    training needs the AReaL venv (CUDA + vLLM/SGLang):
@@ -94,6 +144,36 @@ Same data, model, and topology. Only the **algorithm factors** change, so each r
 
 † GRPO early-stop after collapse. End windows: **951–1000** (GRPO: **251–268**). Details: [docs/20260725-math-hard-report.md](docs/20260725-math-hard-report.md).
 
+### Batch-320 / 500-step SAO vs RI-TBRM
+
+The latest paired comparison uses the packed-attention fix, `flex_attention`,
+320 prompts per optimizer step and 500 steps (160k prompt budget). Final eval:
+all **7,500** `gsm8k_hard_pooled` prompts × 8 samples, same verifier.
+
+| Model | Mean reward | 95% CI | Δ vs reference |
+|---|---:|---:|---:|
+| Reference (k=8) | 0.3874 | — | — |
+| **SAO 500** | **0.6067** | 0.5961–0.6171 | **+0.2193** |
+| RI-TBRM β=0.02, 500 | 0.4236 | 0.4131–0.4339 | +0.0362 |
+| RI-TBRM β=0.002 / reward-scale loss, 500 | 0.4963 | 0.4856–0.5067 | +0.1089 |
+
+Paired per-prompt: SAO beats RI-TBRM β=0.02 on 2,352 prompts, loses on 256,
+ties 4,892 (`SAO − RI = +0.1831`, 95% CI 0.1753–0.1909). Full reports:
+[`docs/experiments/batch320-sao-vs-ri-tbrm.md`](docs/experiments/batch320-sao-vs-ri-tbrm.md)
+and [`docs/experiments/ri-tbrm-beta0p002.md`](docs/experiments/ri-tbrm-beta0p002.md).
+
+The RI β=0.02 training run had a large mid-run 5 s verifier-timeout rate;
+the timeout-corrected curve is essentially flat (last-50 0.4255), matching the
+final 0.4236 eval. The β=0.002 reward-scale run reached 0.4963.
+
+### Reward curves
+
+| SAO (batch 320, 500 steps) | RI-TBRM β=0.02 | RI-TBRM β=0.002 |
+|---|---|---|
+| ![SAO reward](docs/figures/sao-batch320-500step-reward.png) | ![RI-TBRM beta 0.02 reward](docs/figures/ri-tbrm-beta0p02-batch320-500step-reward.png) | ![RI-TBRM beta 0.002 reward](docs/figures/ri-tbrm-beta0p002-batch320-500step-reward.png) |
+
+Diagnostics (reward / KL / response length / clip): ![SAO vs RI-TBRM training](docs/figures/batch320-sao-vs-ri-tbrm-training.png)
+
 ### Curves
 
 ![Online accuracy](docs/figures/math-hard-acc.png)
@@ -110,13 +190,14 @@ Same data, model, and topology. Only the **algorithm factors** change, so each r
 
 | Path | Contents |
 |------|----------|
-| [`sao/`](sao/) | DIS / loss / GAE / critic loop / log metrics |
-| [`configs/`](configs/) | experiment yaml (paths via env placeholders) |
-| [`patches/areal-sao.patch`](patches/areal-sao.patch) | apply to pinned AReaL |
+| [`sao/`](sao/) | DIS / loss / GAE / critic loop / RI-TBRM loss / metrics |
+| [`configs/`](configs/) | experiment yaml (paths via env placeholders); RI-TBRM in [`phase2_hard_ri_tbrm.yaml`](configs/phase2_hard_ri_tbrm.yaml) |
+| [`patches/areal-sao.patch`](patches/areal-sao.patch) | base SAO/RI-TBRM integration for pinned AReaL |
+| [`patches/areal-ri-tbrm-fixes.patch`](patches/areal-ri-tbrm-fixes.patch) | packed-attention/logprob fix + RI-TBRM diagnostics |
 | [`areal-hooks/`](areal-hooks/) | reference excerpts + DIS tests |
-| [`scripts/`](scripts/) | bootstrap / prepare / launch / monitor / reward ctl |
-| [`tests/`](tests/) | unit + config + metrics tests |
-| [`docs/`](docs/) | [MATH-hard report](docs/20260725-math-hard-report.md) · [figures](docs/figures/) |
+| [`scripts/`](scripts/) | bootstrap / prepare / launch / monitor / reward ctl / RI-TBRM value fitting |
+| [`tests/`](tests/) | unit + config + metrics + RI-TBRM tests |
+| [`docs/`](docs/) | [MATH-hard report](docs/20260725-math-hard-report.md) · [RI-TBRM](docs/ri-tbrm.md) · [experiments](docs/experiments/) · [figures](docs/figures/) |
 
 ## Q&A — issues we hit and how this repo addresses them
 
@@ -165,6 +246,46 @@ See [`scripts/start_monitor.sh`](scripts/start_monitor.sh) and [`sao/metrics.py`
 ### Q6. Is G=1 + DIS still “GRPO”?
 
 No. Group-relative advantage needs **G≥2**. The **single-traj + DIS** row ([`configs/phase2_hard_grpo_dis_g1.yaml`](configs/phase2_hard_grpo_dis_g1.yaml)) is a same-budget ablation vs SAO (DIS without critic); do not call it GRPO.
+
+### Q7. Rollout and training logprobs differ by orders of magnitude
+
+**Symptom.** On step 1, when actor == rollout == reference, the same-token
+logprob ratio should be ~1.0. Before the fix, `ri_tbrm_logp_ratio_raw` was
+**0.039–0.041**. PPO/DIS ratios built from those logprobs were equally
+corrupted.
+
+**Root cause.** AReaL's FSDP packed-microbatch path set
+
+```python
+attention_mask={"full_attention": None, "sliding_attention": None}
+```
+
+for Qwen3 models. That layer-type dict makes transformers' `Qwen3Model` skip
+`create_causal_mask` entirely, so SDPA/eager/flex apply **one causal mask over
+the whole packed batch**. Every sequence after the first in a pack attends to
+the preceding sequences, silently corrupting training logprobs. vLLM rolls out
+each sequence in isolation, so the rollout side was correct; the mismatch was
+purely on the training forward.
+
+**Fix.** Set `attention_mask=None` so transformers rebuilds the block-diagonal
+packed causal mask from `position_ids`; use `attn_impl: flex_attention` for
+actor/critic/ref. The fix lives in
+[`patches/areal-ri-tbrm-fixes.patch`](patches/areal-ri-tbrm-fixes.patch) and is
+applied by [`scripts/bootstrap_areal.sh`](scripts/bootstrap_areal.sh).
+
+**Evidence.** After the fix, step-1 `ri_tbrm_logp_ratio_raw` /
+`ri_tbrm_logp_ratio_rolled` are **~0.999**, and the batch-320 SAO and RI-TBRM
+runs use the corrected forward. The diagnostics stay in the training stats so
+future runs fail loudly if alignment regresses. See
+[`docs/ri-tbrm.md`](docs/ri-tbrm.md#packed-attention--logprob-alignment-fix).
+
+## Assets
+
+This repository intentionally contains **no model weights, datasets,
+checkpoints, raw rollout logs, or other large artifacts**. Download the model
+and MATH data separately, then follow the quick start. Curves and small
+aggregate metrics are included under [`docs/figures/`](docs/figures/) and
+[`docs/experiments/data/`](docs/experiments/data/).
 
 ## License
 

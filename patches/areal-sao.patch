@@ -1,5 +1,5 @@
 diff --git a/areal/api/cli_args.py b/areal/api/cli_args.py
-index 50d05aa..6c9822d 100644
+index 50d05aa..9a40762 100644
 --- a/areal/api/cli_args.py
 +++ b/areal/api/cli_args.py
 @@ -46,8 +46,15 @@ class NormConfig:
@@ -45,7 +45,92 @@ index 50d05aa..6c9822d 100644
          if (
              self.mean_level == "group" or self.std_level == "group"
          ) and self.group_size < 1:
-@@ -3126,6 +3139,99 @@ class TeacherConfig:
+@@ -1514,11 +1527,51 @@ class RejectionSamplingConfig:
+             )
+ 
+ 
++@dataclass
++class RITBRMConfig:
++    """Opt-in reference-improved Trajectory Bellman Residual Minimization.
++
++    ``beta`` is deliberately not duplicated here: ``PPOActorConfig.kl_ctl`` is
++    the single source of truth so reward/beta units cannot drift.  The value
++    checkpoint is fitted offline from independent reference rollouts and is
++    loaded frozen by every actor worker.
++    """
++
++    enabled: bool = field(
++        default=False,
++        metadata={"help": "Enable RI-TBRM instead of PPO/GRPO actor loss."},
++    )
++    value_checkpoint: str = field(
++        default="",
++        metadata={"help": "Frozen PromptValueModel checkpoint path (required when enabled)."},
++    )
++    use_sao_value: bool = False
++    learn_value_correction: bool = True
++    value_dim: int = field(
++        default=512,
++        metadata={"help": "Prompt-value feature dimension; must match the checkpoint."},
++    )
++    value_hash_seed: int = field(
++        default=17,
++        metadata={"help": "Prompt feature hash seed; must match the checkpoint."},
++    )
++
++    def __post_init__(self):
++        if self.value_dim < 1:
++            raise ValueError("ri_tbrm.value_dim must be positive")
++        if self.enabled and not self.value_checkpoint:
++            raise ValueError("ri_tbrm.value_checkpoint is required when RI-TBRM is enabled")
++
++
+ @dataclass
+ class PPOActorConfig(TrainEngineConfig):
+     """Configuration for PPO actor model, a subclass of a TrainEngine."""
+ 
+     # Core PPO/GRPO Parameters
++    ri_tbrm: RITBRMConfig = field(
++        default_factory=RITBRMConfig,
++        metadata={"help": "Optional RI-TBRM loss and frozen offline value baseline."},
++    )
+     ppo_n_minibatches: int = field(
+         default=4, metadata={"help": "Number of minibatches for each PPO update"}
+     )
+@@ -1682,6 +1735,10 @@ class PPOActorConfig(TrainEngineConfig):
+         """
+         from areal.utils.constants import ProxLogpMethod
+ 
++        if self.ri_tbrm.enabled:
++            # RI-TBRM optimizes the current training forward directly; it does
++            # not use PPO's proximal-policy importance ratio.
++            return False
+         method = ProxLogpMethod(self.prox_logp_method)
+         return (self.use_decoupled_loss and not method.skips_forward_pass()) or (
+             not self.use_decoupled_loss and self.recompute_logprob
+@@ -1689,6 +1746,21 @@ class PPOActorConfig(TrainEngineConfig):
+ 
+     def __post_init__(self):
+         """Validate PPO actor configuration."""
++        if self.ri_tbrm.enabled:
++            if self._version == "v2":
++                raise ValueError("RI-TBRM currently requires the v1 AReaL train controller")
++            if not self.use_decoupled_loss:
++                raise ValueError("RI-TBRM requires actor.use_decoupled_loss=true")
++            if self.rejection_sampling is not None:
++                raise ValueError("RI-TBRM does not use PPO rejection_sampling; set it to null")
++            if self.use_sapo_loss or self.use_cispo_loss:
++                raise ValueError("RI-TBRM is mutually exclusive with SAPO and CISPO")
++            if self.reward_norm is not None or self.adv_norm is not None:
++                raise ValueError("RI-TBRM requires reward_norm=null and adv_norm=null")
++            if self.reward_scaling != 1.0 or self.reward_bias != 0.0:
++                raise ValueError("RI-TBRM requires reward_scaling=1 and reward_bias=0")
++            if self.kl_ctl <= 0:
++                raise ValueError("RI-TBRM requires actor.kl_ctl (beta) > 0")
+         reward_norm = self.reward_norm
+         if isinstance(reward_norm, (dict, DictConfig)):
+             reward_mean_level = reward_norm.get("mean_level")
+@@ -3126,6 +3198,99 @@ class TeacherConfig:
              )
  
  
@@ -145,7 +230,7 @@ index 50d05aa..6c9822d 100644
  @dataclass
  class PPOConfig(BaseExperimentConfig):
      """Configuration for Proximal Policy Optimization (PPO) reinforcement learning experiments."""
-@@ -3154,6 +3260,12 @@ class PPOConfig(BaseExperimentConfig):
+@@ -3154,6 +3319,12 @@ class PPOConfig(BaseExperimentConfig):
              )
          },
      )
@@ -158,8 +243,56 @@ index 50d05aa..6c9822d 100644
      dynamic_bs: bool = field(
          default=False,
          metadata={
+@@ -3164,7 +3335,18 @@ class PPOConfig(BaseExperimentConfig):
+     )
+ 
+     def __post_init__(self):
+-        """Validate the eval generation config."""
++        """Validate the eval generation config and RI-TBRM topology."""
++        if self.actor.ri_tbrm.enabled:
++            if self.critic is not None:
++                raise ValueError("RI-TBRM does not use a critic; set critic=null")
++            if self.ref is None:
++                raise ValueError("RI-TBRM requires a fixed reference model (ref)")
++            if self.ref.temperature != self.actor.temperature:
++                raise ValueError("RI-TBRM requires ref.temperature == actor.temperature")
++            if "archon" in self.actor.backend.lower() or "archon" in self.ref.backend.lower():
++                raise ValueError("RI-TBRM currently supports FSDP and Megatron backends")
++            if self.gconfig.n_samples != 1:
++                raise ValueError("RI-TBRM currently requires gconfig.n_samples=1")
+         if self.eval_gconfig is None:
+             self.eval_gconfig = self.gconfig.new()
+         # Propagate the LoRA adapter name to the rollout engine so the OpenAI-proxy
+diff --git a/areal/api/engine_api.py b/areal/api/engine_api.py
+index f3ca011..df3e3e5 100644
+--- a/areal/api/engine_api.py
++++ b/areal/api/engine_api.py
+@@ -443,6 +443,7 @@ class TrainEngine(abc.ABC):
+         input_: list[dict[str, Any]] | dict[str, Any],
+         output_seqlens: list[int] | None = None,
+         aggregate_fn: Callable[[list[torch.Tensor]], torch.Tensor] = torch.cat,
++        return_log_partition: bool = False,
+     ) -> torch.Tensor | list[torch.Tensor]:
+         """Run the forward pass or inference on the model.
+ 
+@@ -479,8 +480,14 @@ class TrainEngine(abc.ABC):
+         input_: list[dict[str, Any]] | dict[str, Any],
+         output_seqlens: list[int] | None = None,
+         aggregate_fn: Callable[[list[torch.Tensor]], torch.Tensor] = torch.cat,
++        return_log_partition: bool = False,
+     ) -> torch.Tensor | list[torch.Tensor]:
+-        return self.forward_batch(input_, output_seqlens, aggregate_fn)
++        kwargs: dict[str, Any] = {}
++        if return_log_partition:
++            # Preserve compatibility with engines that do not implement the
++            # optional RI-TBRM output until the flag is actually requested.
++            kwargs["return_log_partition"] = True
++        return self.forward_batch(input_, output_seqlens, aggregate_fn, **kwargs)
+ 
+     @abc.abstractmethod
+     def export_stats(self) -> dict[str, float]:
 diff --git a/areal/api/reward_api.py b/areal/api/reward_api.py
-index 44bef1f..a50f577 100644
+index 44bef1f..04f47e8 100644
 --- a/areal/api/reward_api.py
 +++ b/areal/api/reward_api.py
 @@ -8,6 +8,7 @@ from collections.abc import Callable
@@ -251,8 +384,250 @@ index 44bef1f..a50f577 100644
 +        )
 +
 +    raise ValueError(f"Unknown reward.backend={backend!r}; use 'local' or 'fs_shard'")
+diff --git a/areal/engine/fsdp_engine.py b/areal/engine/fsdp_engine.py
+index 27fc005..730cb78 100644
+--- a/areal/engine/fsdp_engine.py
++++ b/areal/engine/fsdp_engine.py
+@@ -126,7 +126,11 @@ from areal.utils.data import (
+     split_padded_tensor_dict_into_mb_list,
+     unsqueeze_mb_list,
+ )
+-from areal.utils.functional import gather_logprobs, gather_logprobs_entropy
++from areal.utils.functional import (
++    gather_log_partition,
++    gather_logprobs,
++    gather_logprobs_entropy,
++)
+ from areal.utils.hf_utils import load_hf_processor_and_tokenizer, load_hf_tokenizer
+ from areal.utils.network import find_free_ports, format_host_for_url, gethostip
+ from areal.utils.offload import is_tms_enabled, torch_memory_saver
+@@ -844,6 +848,7 @@ class FSDPEngine(TrainEngine):
+         input_: list[dict[str, Any]] | dict[str, Any],
+         output_seqlens: list[int] | None = None,
+         aggregate_fn: Callable[[list[torch.Tensor]], torch.Tensor] = torch.cat,
++        return_log_partition: bool = False,
+     ) -> torch.Tensor | list[torch.Tensor]:
+         self._ensure_ready()
+ 
+@@ -874,7 +879,9 @@ class FSDPEngine(TrainEngine):
+ 
+         def process_output(logits: torch.Tensor, ctx_dict: dict[str, Any]) -> None:
+             ctx = FSDPTrainContext(**ctx_dict)
+-            result = self._compute_forward_result(logits, ctx)
++            result = self._compute_forward_result(
++                logits, ctx, return_log_partition=return_log_partition
++            )
+             outputs.append(result)
+             return None
+ 
+@@ -2106,12 +2113,31 @@ class FSDPEngine(TrainEngine):
+                     entropy = entropy[: -ctx.pad_length]
+                     vocab_min_logits = vocab_min_logits[: -ctx.pad_length]
+                     vocab_max_logits = vocab_max_logits[: -ctx.pad_length]
++            extra_loss_kwargs = {}
++            if getattr(self.config, "ri_tbrm", None) is not None and self.config.ri_tbrm.enabled:
++                if self.enable_tree_training:
++                    raise NotImplementedError("RI-TBRM does not support tree training")
++                log_partition = gather_log_partition(
++                    logits,
++                    temperature=self.config.temperature,
++                    tp_group=self.parallel_helper.tp_group
++                    if self.parallel_helper.tp_size > 1
++                    else None,
++                )
++                if self.parallel_helper.sp_size > 1:
++                    log_partition = self._sp_all_gather(log_partition)
++                    if ctx.ulysses_pad_size > 0:
++                        log_partition = log_partition[: -ctx.ulysses_pad_size]
++                if ctx.pad_length > 0:
++                    log_partition = log_partition[: -ctx.pad_length]
++                extra_loss_kwargs["log_partition"] = log_partition
+             loss = loss_fn(
+                 logprobs,
+                 entropy,
+                 ctx.mb_input,
+                 vocab_min_logits=vocab_min_logits,
+                 vocab_max_logits=vocab_max_logits,
++                **extra_loss_kwargs,
+             )
+         else:
+             values = self._compute_values(logits.squeeze(-1), ctx.ulysses_pad_size)
+@@ -2126,14 +2152,17 @@ class FSDPEngine(TrainEngine):
+         self,
+         logits: torch.Tensor,
+         ctx: FSDPTrainContext,
++        return_log_partition: bool = False,
+     ) -> torch.Tensor | dict[int, torch.Tensor]:
+-        """Compute forward output (logprobs or values)."""
++        """Compute forward output (logprobs, values, or TBRM log partition)."""
+         if self.config.is_critic and self.enable_tree_training:
+             raise NotImplementedError(
+                 "Tree training with critic model is not supported yet."
+             )
+         if not self.config.is_critic:
+             if self.enable_tree_training:
++                if return_log_partition:
++                    raise NotImplementedError("RI-TBRM does not support tree training")
+                 result = _gather_packed_tree_logprobs(
+                     logits,
+                     ctx.trie_node,
+@@ -2147,7 +2176,22 @@ class FSDPEngine(TrainEngine):
+             result = self._compute_logprobs(
+                 logits, ctx.model_inputs, ctx.ulysses_pad_size
+             )
++            if return_log_partition:
++                log_partition = gather_log_partition(
++                    logits,
++                    temperature=self.config.temperature,
++                    tp_group=self.parallel_helper.tp_group
++                    if self.parallel_helper.tp_size > 1
++                    else None,
++                )
++                if self.parallel_helper.sp_size > 1:
++                    log_partition = self._sp_all_gather(log_partition)
++                    if ctx.ulysses_pad_size > 0:
++                        log_partition = log_partition[: -ctx.ulysses_pad_size]
++                result = torch.stack([result, log_partition], dim=-1)
+         else:
++            if return_log_partition:
++                raise ValueError("log partition is only defined for actor models")
+             result = self._compute_values(logits.squeeze(-1), ctx.ulysses_pad_size)
+         if ctx.pad_length > 0:
+             result = result[: -ctx.pad_length]
+@@ -2172,6 +2216,10 @@ class FSDPPPOActor(FSDPEngine):
+     def compute_logp(self, *args, **kwargs) -> list[torch.Tensor] | None:
+         return self.actor.compute_logp(*args, **kwargs)
+ 
++    @torch.no_grad()
++    def compute_tbrm_logp(self, *args, **kwargs):
++        return self.actor.compute_tbrm_logp(*args, **kwargs)
++
+     @torch.no_grad()
+     def compute_advantages(self, *args, **kwargs) -> list[dict[str, Any]]:
+         return self.actor.compute_advantages(*args, **kwargs)
+diff --git a/areal/engine/megatron_engine.py b/areal/engine/megatron_engine.py
+index 6e26845..60c4454 100644
+--- a/areal/engine/megatron_engine.py
++++ b/areal/engine/megatron_engine.py
+@@ -121,7 +121,11 @@ from areal.utils.data import (
+     split_padded_tensor_dict_into_mb_list,
+     unpad_logits,
+ )
+-from areal.utils.functional import gather_logprobs, gather_logprobs_entropy
++from areal.utils.functional import (
++    gather_log_partition,
++    gather_logprobs,
++    gather_logprobs_entropy,
++)
+ from areal.utils.hf_utils import load_hf_processor_and_tokenizer, load_hf_tokenizer
+ from areal.utils.lock import DistributedLock
+ from areal.utils.network import find_free_ports, format_host_for_url, gethostip
+@@ -1096,6 +1100,7 @@ class MegatronEngine(TrainEngine):
+         input_: list[dict[str, Any]] | dict[str, Any],
+         output_seqlens: list[int] | None = None,
+         aggregate_fn: Callable[[list[torch.Tensor]], torch.Tensor] = torch.cat,
++        return_log_partition: bool = False,
+     ) -> torch.Tensor | list[torch.Tensor]:
+         self._ensure_ready()
+ 
+@@ -1125,7 +1130,9 @@ class MegatronEngine(TrainEngine):
+         outputs: list[torch.Tensor] = []
+ 
+         def process_output(output: torch.Tensor, inputs: dict[str, Any]) -> None:
+-            result = self._compute_forward_result(output, inputs)
++            result = self._compute_forward_result(
++                output, inputs, return_log_partition=return_log_partition
++            )
+             outputs.append(result)
+             return None
+ 
+@@ -2418,6 +2425,28 @@ class MegatronEngine(TrainEngine):
+                     inputs = {
+                         k: v for k, v in inputs.items() if not k.startswith("_cp_")
+                     }
++            extra_loss_kwargs = {}
++            if getattr(self.config, "ri_tbrm", None) is not None and self.config.ri_tbrm.enabled:
++                if self.enable_tree_training:
++                    raise NotImplementedError("RI-TBRM does not support tree training")
++                log_partition = gather_log_partition(
++                    output,
++                    temperature=self.config.temperature,
++                    tp_group=mpu.get_tensor_model_parallel_group()
++                    if mpu.get_tensor_model_parallel_world_size() > 1
++                    else None,
++                )
++                if cp_padded_cu_seqlens is not None:
++                    log_partition = reassemble_cp_packed_logprobs(
++                        log_partition, cp_padded_cu_seqlens
++                    )
++                    log_partition = unpad_logits(
++                        log_partition,
++                        cp_padding_length,
++                        cp_padded_cu_seqlens,
++                        cp_old_cu_seqlens,
++                    )
++                extra_loss_kwargs["log_partition"] = log_partition
+             loss = loss_fn(
+                 logprobs,
+                 entropy,
+@@ -2426,6 +2455,7 @@ class MegatronEngine(TrainEngine):
+                 vocab_max_logits=vocab_max_logits,
+                 vocab_mean_logits=vocab_mean_logits,
+                 vocab_norm_logits=vocab_norm_logits,
++                **extra_loss_kwargs,
+             )
+         else:
+             values = output.squeeze(-1)
+@@ -2438,6 +2468,7 @@ class MegatronEngine(TrainEngine):
+         self,
+         output: torch.Tensor,
+         inputs: dict[str, Any],
++        return_log_partition: bool = False,
+     ) -> torch.Tensor | dict[int, torch.Tensor]:
+         if self.config.is_critic and self.enable_tree_training:
+             raise NotImplementedError(
+@@ -2445,6 +2476,8 @@ class MegatronEngine(TrainEngine):
+             )
+         if not self.config.is_critic:
+             if self.enable_tree_training:
++                if return_log_partition:
++                    raise NotImplementedError("RI-TBRM does not support tree training")
+                 logprobs = _gather_packed_tree_logprobs(
+                     output,
+                     inputs["trie_node"],
+@@ -2464,8 +2497,19 @@ class MegatronEngine(TrainEngine):
+                 if mpu.get_tensor_model_parallel_world_size() > 1
+                 else None,
+             )
++            if return_log_partition:
++                log_partition = gather_log_partition(
++                    output,
++                    temperature=self.config.temperature,
++                    tp_group=mpu.get_tensor_model_parallel_group()
++                    if mpu.get_tensor_model_parallel_world_size() > 1
++                    else None,
++                )
++                return torch.stack([logprobs, log_partition], dim=-1)
+             return logprobs
+         else:
++            if return_log_partition:
++                raise ValueError("log partition is only defined for actor models")
+             values = output.squeeze(-1)
+             return values
+ 
+@@ -2488,6 +2532,10 @@ class MegatronPPOActor(MegatronEngine):
+     def compute_logp(self, *args, **kwargs) -> list[torch.Tensor] | None:
+         return self.actor.compute_logp(*args, **kwargs)
+ 
++    @torch.no_grad()
++    def compute_tbrm_logp(self, *args, **kwargs):
++        return self.actor.compute_tbrm_logp(*args, **kwargs)
++
+     @torch.no_grad()
+     def compute_advantages(self, *args, **kwargs) -> list[dict[str, Any]]:
+         return self.actor.compute_advantages(*args, **kwargs)
 diff --git a/areal/infra/utils/ray_placement_group.py b/areal/infra/utils/ray_placement_group.py
-index 4372ef0..5dc7c24 100644
+index 4372ef0..6987ffc 100644
 --- a/areal/infra/utils/ray_placement_group.py
 +++ b/areal/infra/utils/ray_placement_group.py
 @@ -1,6 +1,7 @@
@@ -285,7 +660,7 @@ index 4372ef0..5dc7c24 100644
      try:
          ray.get(pg.ready(), timeout=timeout)
 diff --git a/areal/reward/__init__.py b/areal/reward/__init__.py
-index d6b8e42..9df9092 100644
+index d6b8e42..68b6836 100644
 --- a/areal/reward/__init__.py
 +++ b/areal/reward/__init__.py
 @@ -1,6 +1,9 @@
@@ -454,398 +829,9 @@ index d6b8e42..9df9092 100644
      "gsm8k_reward_fn",
      "geometry3k_reward_fn",
      "clevr_count_70k_reward_fn",
-diff --git a/areal/trainer/ppo/actor.py b/areal/trainer/ppo/actor.py
-index 0da0455..04b385a 100644
---- a/areal/trainer/ppo/actor.py
-+++ b/areal/trainer/ppo/actor.py
-@@ -576,6 +576,10 @@ def grpo_loss_fn(
-         dual_clip_ratio=stat["dual_clip_mask"].float(),
-         denominator="n_valid_tokens",
-     )
-+    # Explicit scalar aliases for Phase2 compare reports / repro-todo.
-+    _pg = stat["loss"]
-+    if isinstance(_pg, torch.Tensor) and _pg.numel() > 0:
-+        stats_tracker.scalar(pg_loss=float(_pg.detach().float().mean().item()))
-     if "behave_imp_weight" in stat:
-         stats_tracker.denominator(unclipped_behave_tokens=stat["behave_mask"])
-         stats_tracker.stat(
-@@ -584,7 +588,11 @@ def grpo_loss_fn(
-             denominator="unclipped_behave_tokens",
-         )
-     if "filtered_fraction" in stat:
--        stats_tracker.scalar(rs_filtered_fraction=stat["filtered_fraction"])
-+        _mask_ratio = float(stat["filtered_fraction"])
-+        stats_tracker.scalar(
-+            rs_filtered_fraction=_mask_ratio,
-+            **{"dis/mask_ratio": _mask_ratio},
-+        )
- 
-     if vocab_min_logits is not None and vocab_max_logits is not None:
-         stats_tracker.stat(
-diff --git a/areal/trainer/ppo/critic.py b/areal/trainer/ppo/critic.py
-index 05f83c7..121f439 100644
---- a/areal/trainer/ppo/critic.py
-+++ b/areal/trainer/ppo/critic.py
-@@ -62,16 +62,17 @@ class PPOCritic:
-             data,
-             mb_spec=MicroBatchSpec(n_mbs=self.config.ppo_n_minibatches),
-         )
--        for mb in mb_inputs.mbs:
--            train_stat = self.engine.train_batch(
--                mb,
--                loss_fn=functools.partial(
--                    ppo_loss_fn,
--                    eps_clip=self.config.eps_clip,
--                ),
--                loss_weight_fn=lambda x: x["loss_mask"].count_nonzero(),
--            )
--            stats_tracker.scalar(**train_stat)
-+        with stats_tracker.scope("update"):
-+            for mb in mb_inputs.mbs:
-+                train_stat = self.engine.train_batch(
-+                    mb,
-+                    loss_fn=functools.partial(
-+                        ppo_loss_fn,
-+                        eps_clip=self.config.eps_clip,
-+                    ),
-+                    loss_weight_fn=lambda x: x["loss_mask"].count_nonzero(),
-+                )
-+                stats_tracker.scalar(**train_stat)
- 
- 
- class PPOCriticController(TrainController):
-@@ -137,6 +138,9 @@ def ppo_loss_fn(
-         clip_ratio=stat["clip_mask"].float(),
-         denominator="n_valid_tokens",
-     )
-+    _vl = stat["loss"]
-+    if isinstance(_vl, torch.Tensor) and _vl.numel() > 0:
-+        stats_tracker.scalar(value_loss=float(_vl.detach().float().mean().item()))
- 
-     clip_mask = stat["clip_mask"]
-     clipped_new_value = torch.where(clip_mask, value.detach(), 0.0)
-diff --git a/areal/trainer/rl_trainer.py b/areal/trainer/rl_trainer.py
-index ef89734..0294e9f 100644
---- a/areal/trainer/rl_trainer.py
-+++ b/areal/trainer/rl_trainer.py
-@@ -310,7 +310,13 @@ class PPOTrainer:
-         )
- 
-         self.eval_rollout = None
--        if not self._online_mode:
-+        # Skip eval rollout when there is no validation set — avoids a second
-+        # proxy fleet that is unused and can stall single-controller startups.
-+        if (
-+            not self._online_mode
-+            and config.valid_dataset is not None
-+            and valid_dataset is not None
-+        ):
-             self.eval_rollout = self._init_rollout(
-                 config.rollout, is_eval=True, lora_path=initial_lora_path
-             )
-@@ -756,7 +762,10 @@ class PPOTrainer:
-                         args={"global_step": global_step},
-                     ),
-                 ):
--                    self.critic.ppo_update(adv_batch)
-+                    # SAO: faster critic updates (K>1). Default 1 preserves stock AReaL.
-+                    critic_k = max(1, int(os.environ.get("SAO_CRITIC_K", "1")))
-+                    for _ in range(critic_k):
-+                        self.critic.ppo_update(adv_batch)
-                     self.critic.step_lr_scheduler()
-                     self.critic.get_device_stats().log("ppo critic update")
-                 if self._should_offload_critic:
-@@ -1185,6 +1194,7 @@ class PPOTrainer:
-             global_step,
-             tokenizer=self.tokenizer,
-             processor=self.processor,
-+            name="actor",
-         )
-         if self.critic is not None:
-             self.saver.save(
-@@ -1282,6 +1292,8 @@ class PPOTrainer:
-         # Upload statistics to the logger (e.g., wandb)
-         stats = self.actor.export_stats()
-         stats.update(self.rollout.export_stats())
-+        if self.critic is not None:
-+            stats.update(self.critic.export_stats())
-         if self.eval_rollout is not None:
-             stats.update(self.eval_rollout.export_stats())
-         self.stats_logger.commit(epoch, epoch_step, global_step, stats)
-diff --git a/areal/utils/data.py b/areal/utils/data.py
-index 1560742..26747f3 100644
---- a/areal/utils/data.py
-+++ b/areal/utils/data.py
-@@ -4,6 +4,7 @@
- # Copyright (c) 2023, Tri Dao.
- 
- import copy
-+from collections import deque
- from collections.abc import Callable, Iterator, Sequence
- from dataclasses import dataclass
- from typing import Any, NamedTuple
-@@ -1386,6 +1387,7 @@ class Normalization:
-     Supports independent specification of normalization level for mean and std:
-     - "batch": normalize across entire batch (with optional all_reduce in distributed setting)
-     - "group": normalize within fixed-size groups
-+    - "running": subtract sliding-window mean of recent batch means (baseline)
-     - None: no centering or no std scaling
-     """
- 
-@@ -1396,6 +1398,8 @@ class Normalization:
-         self.std_unbiased = config.std_unbiased
-         self.group_size = config.group_size
-         self.eps = config.eps
-+        self.running_window = getattr(config, "running_window", 128)
-+        self._running_means: deque[float] = deque(maxlen=self.running_window)
- 
-     def _build_group_slices(
-         self, bs: int, group_sizes: list[int] | None
-@@ -1484,6 +1488,23 @@ class Normalization:
-                         reduce_group=None,
-                     )
-                 mean[s] = group_mean.expand_as(xx)
-+        elif self.mean_level == "running":
-+            batch_mean = self._compute_mean(
-+                x,
-+                loss_mask,
-+                high_precision=high_precision,
-+                leave_one_out=False,
-+                all_reduce=True,
-+                reduce_group=reduce_group,
-+            )
-+            # Scalar batch mean → sliding window; use prior window as baseline.
-+            bm = float(batch_mean.detach().float().reshape(-1)[0].item())
-+            if len(self._running_means) == 0:
-+                baseline = bm
-+            else:
-+                baseline = sum(self._running_means) / len(self._running_means)
-+            self._running_means.append(bm)
-+            mean = torch.full_like(x, baseline)
-         else:  # mean_level == "none"
-             mean = torch.zeros_like(x)
- 
-diff --git a/areal/utils/recover.py b/areal/utils/recover.py
-index 9af81b7..18c0701 100644
---- a/areal/utils/recover.py
-+++ b/areal/utils/recover.py
-@@ -309,8 +309,22 @@ class RecoverHandler:
-             stats_logger.load_state_dict(recover_info.stats_logger_info)
-             dataloader.load_state_dict(recover_info.dataloader_info)
- 
--            for name, engine_ in normalized_engine.items():
--                self._load_checkpoint(engine_, name=name)
-+            # SAO_RECOVER_STEP_ONLY=1: keep step/stats/dataloader counters but skip
-+            # dcp load (e.g. topo changed d26→d16; weights come from actor.path HF).
-+            step_only = os.environ.get("SAO_RECOVER_STEP_ONLY", "").strip() in (
-+                "1",
-+                "true",
-+                "True",
-+                "yes",
-+            )
-+            if step_only:
-+                logger.warning(
-+                    "SAO_RECOVER_STEP_ONLY: skipping recover dcp load; "
-+                    "using actor.path HF weights and recover step counters only."
-+                )
-+            else:
-+                for name, engine_ in normalized_engine.items():
-+                    self._load_checkpoint(engine_, name=name)
-             global_step = recover_info.last_step_info.global_step
- 
-             if inference_engine is not None:
-@@ -411,6 +425,17 @@ def check_if_auto_recover(config: RecoverConfig) -> bool:
-             logger.warning(msg)
-             return False
- 
-+        step_only = os.environ.get("SAO_RECOVER_STEP_ONLY", "").strip() in (
-+            "1",
-+            "true",
-+            "True",
-+            "yes",
-+        )
-+        if step_only:
-+            logger.warning(
-+                "SAO_RECOVER_STEP_ONLY: treating recover_info as valid without dcp."
-+            )
-+            return True
-         save_root = Saver.get_save_root(experiment_name, trial_name, fileroot)
-         for name in os.listdir(save_root):
-             if not os.path.isdir(os.path.join(save_root, name)):
-diff --git a/areal/utils/stats_logger.py b/areal/utils/stats_logger.py
-index 220e6d3..5091b36 100644
---- a/areal/utils/stats_logger.py
-+++ b/areal/utils/stats_logger.py
-@@ -7,10 +7,14 @@ from dataclasses import asdict
- 
- import swanlab
- import torch.distributed as dist
--import trackio
- import wandb
- from tensorboardX import SummaryWriter
- 
-+try:
-+    import trackio
-+except ImportError:
-+    trackio = None
-+
- from areal.api import FinetuneSpec
- from areal.api.cli_args import BaseExperimentConfig, StatsLoggerConfig
- from areal.utils import logging
-@@ -98,6 +102,10 @@ class StatsLogger:
-         self._trackio_enabled = False
-         trackio_config = self.config.trackio
-         if trackio_config.mode != "disabled":
-+            if trackio is None:
-+                raise ImportError(
-+                    "Trackio logging is enabled, but trackio dependencies are unavailable"
-+                )
-             trackio.init(
-                 project=trackio_config.project or self.config.experiment_name,
-                 name=trackio_config.name or self.config.trial_name,
-diff --git a/areal/workflow/rlvr.py b/areal/workflow/rlvr.py
-index aa8e28a..85be247 100644
---- a/areal/workflow/rlvr.py
-+++ b/areal/workflow/rlvr.py
-@@ -9,13 +9,13 @@ from transformers import PreTrainedTokenizerFast
- 
- from areal import workflow_context
- from areal.api import (
--    AsyncRewardWrapper,
-     InferenceEngine,
-     ModelRequest,
-     ModelResponse,
-     RolloutWorkflow,
- )
--from areal.api.cli_args import GenerationHyperparameters
-+from areal.api.cli_args import GenerationHyperparameters, RewardConfig
-+from areal.api.reward_api import build_async_reward_executor
- from areal.utils import logging, stats_tracker
- from areal.utils.dynamic_import import import_from_string
- from areal.utils.hf_utils import apply_chat_template
-@@ -59,8 +59,10 @@ class RLVRWorkflow(RolloutWorkflow):
-         | str = default_get_input_ids_fn,
-         data_extract_prompt_fn: Callable[[dict[str, Any]], Any]
-         | str = default_data_extract_prompt_fn,
-+        reward_config: RewardConfig | None = None,
-     ):
-         self.reward_fn = reward_fn
-+        self.reward_config = reward_config
-         self.tokenizer = tokenizer
-         if isinstance(self.tokenizer, str):
-             from areal.utils.hf_utils import load_hf_tokenizer
-@@ -69,8 +71,25 @@ class RLVRWorkflow(RolloutWorkflow):
-             self.tokenizer = tokenizer
-         self.gconfig = gconfig.new_with_stop_and_pad_token_ids(self.tokenizer)
-         self.enable_thinking = enable_thinking
--        if not isinstance(reward_fn, str):
--            self.async_reward_fn = AsyncRewardWrapper(reward_fn)
-+        self._reward_fn_path: str | None = (
-+            reward_fn if isinstance(reward_fn, str) else None
-+        )
-+        backend = (
-+            getattr(reward_config, "backend", "local") if reward_config else "local"
-+        )
-+        if backend == "fs_shard":
-+            if not isinstance(reward_fn, str):
-+                raise TypeError(
-+                    "RLVRWorkflow with reward.backend=fs_shard requires "
-+                    "reward_fn as an import path string"
-+                )
-+            self.async_reward_fn = build_async_reward_executor(
-+                reward_fn, reward_config
-+            )
-+        elif not isinstance(reward_fn, str):
-+            self.async_reward_fn = build_async_reward_executor(
-+                reward_fn, reward_config
-+            )
-         # Support string paths for get_input_ids_fn
-         if isinstance(get_input_ids_fn, str):
-             get_input_ids_fn = import_from_string(get_input_ids_fn)
-@@ -87,16 +106,7 @@ class RLVRWorkflow(RolloutWorkflow):
-         prompt_str: str,
-         task_data: dict[str, Any],
-     ) -> float:
--        """Decode completion and compute reward.
--
--        Traces reward phase execution for SessionTracer. Decodes output tokens
--        to string, calls async reward function, and logs metric to stats tracker.
--
--        Returns
--        -------
--        float
--            Reward value.
--        """
-+        """Decode completion and compute reward."""
-         completions_str = self.tokenizer.decode(resp.output_tokens)
-         reward = await self.async_reward_fn(
-             prompt_str,
-@@ -116,17 +126,7 @@ class RLVRWorkflow(RolloutWorkflow):
-         prompt_str: str,
-         task_data: dict[str, Any],
-     ) -> tuple[ModelResponse, float]:
--        """Generate one sample and compute its reward.
--
--        Registers a new session for this sample, calls engine.agenerate,
--        computes reward, and logs metrics. SessionTracer automatically
--        tracks generate and reward phases via @trace_session decorators.
--
--        Returns
--        -------
--        tuple[ModelResponse, float]
--            Model response and reward value.
--        """
-+        """Generate one sample and compute its reward."""
-         async with atrace_session_phase("generate"):
-             resp = await engine.agenerate(req)
- 
-@@ -139,10 +139,12 @@ class RLVRWorkflow(RolloutWorkflow):
-     async def arun_episode(
-         self, engine: InferenceEngine, data: dict[str, Any]
-     ) -> dict[str, torch.Tensor]:
--        # NOTE: load reward function dynamically if given as string
--        if isinstance(self.reward_fn, str):
--            self.reward_fn = import_from_string(self.reward_fn)
--            self.async_reward_fn = AsyncRewardWrapper(self.reward_fn)
-+        # Local backend: load reward function dynamically if given as string.
-+        # shared FS backend already constructed the client in __init__.
-+        if not hasattr(self, "async_reward_fn"):
-+            self.async_reward_fn = build_async_reward_executor(
-+                self.reward_fn, self.reward_config
-+            )
- 
-         input_ids = self.get_input_ids_fn(
-             self.data_extract_prompt_fn(data),
-@@ -158,10 +160,8 @@ class RLVRWorkflow(RolloutWorkflow):
- 
-         prompt_str = self.tokenizer.decode(input_ids)
- 
--        # Generate single response and compute reward
-         resp, reward = await self._collect_samples(engine, req, prompt_str, data)
- 
--        # Build result tensor dict with batch dim 1
-         seq = resp.input_tokens + resp.output_tokens
-         logprobs = [0.0] * resp.input_len + resp.output_logprobs
-         loss_mask = [0] * resp.input_len + [1] * resp.output_len
-diff --git a/areal/reward/simple_answer.py b/areal/reward/simple_answer.py
-new file mode 100644
-index 0000000..781859d
---- /dev/null
-+++ b/areal/reward/simple_answer.py
-@@ -0,0 +1,10 @@
-+# SPDX-License-Identifier: Apache-2.0
-+"""Lightweight reward fn for shared FS CPU smoke (no math_verify)."""
-+
-+
-+def simple_answer_reward_fn(
-+    prompt, completions, prompt_ids=None, completion_ids=None, answer=None, **kwargs
-+) -> float:
-+    if answer is None:
-+        return 0.0
-+    return 1.0 if str(answer) in str(completions) else 0.0
 diff --git a/areal/reward/fs_client.py b/areal/reward/fs_client.py
 new file mode 100644
-index 0000000..679eec4
+index 0000000..d448673
 --- /dev/null
 +++ b/areal/reward/fs_client.py
 @@ -0,0 +1,205 @@
@@ -1056,7 +1042,7 @@ index 0000000..679eec4
 +            await asyncio.sleep(self.poll_interval)
 diff --git a/areal/reward/fs_protocol.py b/areal/reward/fs_protocol.py
 new file mode 100644
-index 0000000..d58f41e
+index 0000000..99b2953
 --- /dev/null
 +++ b/areal/reward/fs_protocol.py
 @@ -0,0 +1,213 @@
@@ -1275,7 +1261,7 @@ index 0000000..d58f41e
 +    return removed
 diff --git a/areal/reward/fs_worker.py b/areal/reward/fs_worker.py
 new file mode 100644
-index 0000000..9fb21ed
+index 0000000..0a04e02
 --- /dev/null
 +++ b/areal/reward/fs_worker.py
 @@ -0,0 +1,377 @@
@@ -1656,319 +1642,14 @@ index 0000000..9fb21ed
 +
 +if __name__ == "__main__":
 +    raise SystemExit(main())
-diff --git a/tests/test_fs_sharded_reward.py b/tests/test_fs_sharded_reward.py
+diff --git a/areal/reward/simple_answer.py b/areal/reward/simple_answer.py
 new file mode 100644
-index 0000000..06e31e8
+index 0000000..95492c8
 --- /dev/null
-+++ b/tests/test_fs_sharded_reward.py
-@@ -0,0 +1,217 @@
-+# SPDX-License-Identifier: Apache-2.0
-+"""Unit tests for shared FS sharded reward protocol / client / worker."""
-+
-+from __future__ import annotations
-+
-+import asyncio
-+import json
-+import os
-+import signal
-+import time
-+from concurrent.futures import ProcessPoolExecutor
-+from pathlib import Path
-+
-+import pytest
-+
-+from areal.api.cli_args import RewardConfig, FSRewardConfig, FSRewardWorkerConfig
-+from areal.api.reward_api import AsyncRewardWrapper, build_async_reward_executor
-+from areal.reward.fs_client import RewardInfraError, FSRewardClient
-+from areal.reward.fs_protocol import (
-+    atomic_write_json,
-+    build_result,
-+    cleanup_orphans,
-+    inbox_path,
-+    outbox_path,
-+    stable_shard,
-+    write_manifest,
-+)
-+from areal.reward.fs_worker import FSRewardWorker
-+
-+
-+def _dummy_reward(prompt, completions, prompt_ids, completion_ids, answer="4", **kw):
-+    return 1.0 if str(answer) in str(completions) else 0.0
-+
-+
-+@pytest.fixture(autouse=True)
-+def _isolate_executor_state():
-+    AsyncRewardWrapper._atexit_shutdown_all()
-+    yield
-+    AsyncRewardWrapper._atexit_shutdown_all()
-+
-+
-+class TestProtocol:
-+    def test_stable_shard_deterministic(self):
-+        assert stable_shard("abc", 2) == stable_shard("abc", 2)
-+        shards = {stable_shard(f"id{i}", 2) for i in range(200)}
-+        assert shards == {0, 1}
-+
-+    def test_atomic_write_visible(self, tmp_path: Path):
-+        p = tmp_path / "x.json"
-+        atomic_write_json(p, {"a": 1})
-+        assert json.loads(p.read_text()) == {"a": 1}
-+
-+    def test_cleanup_orphans(self, tmp_path: Path):
-+        write_manifest(tmp_path, {"shard_count": 2, "run_id": "t"})
-+        old = inbox_path(tmp_path, 0, "oldtask")
-+        atomic_write_json(old, {"task_id": "oldtask"})
-+        os.utime(old, (time.time() - 1000, time.time() - 1000))
-+        fresh = inbox_path(tmp_path, 0, "newtask")
-+        atomic_write_json(fresh, {"task_id": "newtask"})
-+        removed = cleanup_orphans(tmp_path, task_ttl_seconds=100)
-+        assert removed["inbox"] >= 1
-+        assert not old.exists()
-+        assert fresh.exists()
-+
-+
-+class TestFactoryLocal:
-+    @pytest.mark.asyncio
-+    async def test_local_default(self):
-+        ex = build_async_reward_executor(_dummy_reward, None)
-+        assert isinstance(ex, AsyncRewardWrapper)
-+        assert await ex("p", "answer is 4", [], [], answer="4") == 1.0
-+
-+    @pytest.mark.asyncio
-+    async def test_local_config(self):
-+        cfg = RewardConfig(backend="local", timeout_seconds=5, max_retries=0)
-+        ex = build_async_reward_executor(_dummy_reward, cfg)
-+        assert await ex("p", "nope", [], [], answer="4") == 0.0
-+
-+    def test_fs_requires_string(self):
-+        cfg = RewardConfig(backend="fs_shard")
-+        with pytest.raises(TypeError):
-+            build_async_reward_executor(_dummy_reward, cfg)
-+
-+
-+class Testshared FSClientWorker:
-+    @pytest.mark.asyncio
-+    async def test_end_to_end_two_shards(self, tmp_path: Path):
-+        import subprocess
-+        import sys
-+
-+        write_manifest(
-+            tmp_path,
-+            {
-+                "shard_count": 2,
-+                "run_id": "ut",
-+                "reward_fn": "areal.reward.simple_answer.simple_answer_reward_fn",
-+            },
-+        )
-+        procs = []
-+        for shard, host in ((0, "worker-0"), (1, "worker-1")):
-+            p = subprocess.Popen(
-+                [
-+                    sys.executable,
-+                    "-m",
-+                    "areal.reward.fs_worker",
-+                    "--root",
-+                    str(tmp_path),
-+                    "--shard",
-+                    str(shard),
-+                    "--host",
-+                    host,
-+                    "--concurrency",
-+                    "2",
-+                ],
-+                stdout=subprocess.DEVNULL,
-+                stderr=subprocess.DEVNULL,
-+            )
-+            procs.append(p)
-+
-+        try:
-+            deadline = time.time() + 20
-+            while time.time() < deadline:
-+                ok = True
-+                for host in ("worker-0", "worker-1"):
-+                    p = tmp_path / "status" / f"{host}.json"
-+                    if not p.exists() or not json.loads(p.read_text()).get("ready"):
-+                        ok = False
-+                        break
-+                if ok:
-+                    break
-+                await asyncio.sleep(0.05)
-+            else:
-+                raise AssertionError("workers not ready")
-+
-+            client = FSRewardClient(
-+                "areal.reward.simple_answer.simple_answer_reward_fn",
-+                root=tmp_path,
-+                shard_count=2,
-+                timeout_seconds=30,
-+                poll_interval_ms=20,
-+                on_error="raise",
-+                worker_hosts=["worker-0", "worker-1"],
-+            )
-+
-+            scores = await asyncio.gather(
-+                *[
-+                    client("q", f"The answer is {i}", [], [], answer=str(i))
-+                    for i in range(8)
-+                ]
-+            )
-+            assert all(s == 1.0 for s in scores)
-+
-+            zeros = await asyncio.gather(
-+                *[
-+                    client("q", "The answer is 0", [], [], answer="99")
-+                    for _ in range(4)
-+                ]
-+            )
-+            assert all(z == 0.0 for z in zeros)
-+        finally:
-+            for p in procs:
-+                p.send_signal(signal.SIGTERM)
-+            for p in procs:
-+                p.wait(timeout=15)
-+
-+    @pytest.mark.asyncio
-+    async def test_timeout_fail_fast(self, tmp_path: Path):
-+        write_manifest(tmp_path, {"shard_count": 2, "run_id": "t"})
-+        for host in ("worker-0", "worker-1"):
-+            atomic_write_json(
-+                tmp_path / "status" / f"{host}.json",
-+                {"ready": True, "heartbeat_at": time.time(), "host": host},
-+            )
-+        client = FSRewardClient(
-+            "areal.reward.gsm8k.gsm8k_reward_fn",
-+            root=tmp_path,
-+            shard_count=2,
-+            timeout_seconds=0.2,
-+            poll_interval_ms=20,
-+            on_error="raise",
-+            worker_hosts=["worker-0", "worker-1"],
-+        )
-+        with pytest.raises(RewardInfraError):
-+            await client("q", "4", [], [], answer="4")
-+
-+    @pytest.mark.asyncio
-+    async def test_on_error_zero(self, tmp_path: Path):
-+        write_manifest(tmp_path, {"shard_count": 2, "run_id": "t"})
-+        for host in ("worker-0", "worker-1"):
-+            atomic_write_json(
-+                tmp_path / "status" / f"{host}.json",
-+                {"ready": True, "heartbeat_at": time.time(), "host": host},
-+            )
-+        client = FSRewardClient(
-+            "areal.reward.gsm8k.gsm8k_reward_fn",
-+            root=tmp_path,
-+            shard_count=2,
-+            timeout_seconds=0.15,
-+            on_error="zero",
-+            worker_hosts=["worker-0", "worker-1"],
-+        )
-+        assert await client("q", "4", [], [], answer="4") == 0.0
-+        assert client.stats["infra_error"] >= 1
-+
-+    def test_duplicate_task_id_idempotent_result(self, tmp_path: Path):
-+        write_manifest(tmp_path, {"shard_count": 1, "run_id": "t"})
-+        tid = "sameid"
-+        atomic_write_json(
-+            outbox_path(tmp_path, tid),
-+            build_result(task_id=tid, status="ok", score=1.0),
-+        )
-+        # second write overwrites atomically — last wins
-+        atomic_write_json(
-+            outbox_path(tmp_path, tid),
-+            build_result(task_id=tid, status="ok", score=1.0),
-+        )
-+        assert json.loads(outbox_path(tmp_path, tid).read_text())["score"] == 1.0
-diff --git a/tests/test_fs_worker_drain.py b/tests/test_fs_worker_drain.py
-new file mode 100644
-index 0000000..383a570
---- /dev/null
-+++ b/tests/test_fs_worker_drain.py
-@@ -0,0 +1,76 @@
-+# SPDX-License-Identifier: Apache-2.0
-+"""Unit tests for shared FS reward worker BrokenProcessPool drain fix (issue 20260724)."""
-+
-+from __future__ import annotations
-+
-+from concurrent.futures import Future
-+from pathlib import Path
-+from unittest.mock import MagicMock
-+
-+import pytest
-+
-+from areal.reward.fs_worker import FSRewardWorker
-+
-+
-+class _BrokenFut:
-+    """Minimal Future-like object that is done and raises BrokenProcessPool."""
-+
-+    def __init__(self, err: BaseException):
-+        self._err = err
-+
-+    def done(self) -> bool:
-+        return True
-+
-+    def result(self):
-+        raise self._err
-+
-+
-+def test_drain_done_broken_pool_does_not_keyerror(tmp_path: Path):
-+    # concurrent.futures.process.BrokenProcessPool
-+    from concurrent.futures.process import BrokenProcessPool
-+
-+    w = FSRewardWorker(
-+        root=tmp_path,
-+        shard=0,
-+        host="worker-0",
-+        concurrency=4,
-+    )
-+    (tmp_path / "outbox").mkdir(parents=True, exist_ok=True)
-+    (tmp_path / "inbox" / "0").mkdir(parents=True, exist_ok=True)
-+
-+    inbox_a = tmp_path / "inbox" / "0" / "a.json"
-+    inbox_b = tmp_path / "inbox" / "0" / "b.json"
-+    inbox_a.write_text("{}")
-+    inbox_b.write_text("{}")
-+
-+    fut1 = _BrokenFut(BrokenProcessPool("pool dead"))
-+    fut2 = _BrokenFut(BrokenProcessPool("pool dead"))
-+    w._inflight[fut1] = {  # type: ignore[index]
-+        "task_id": "a",
-+        "inbox_path": inbox_a,
-+        "created_at": 1.0,
-+        "submit_at_wall": 1.1,
-+    }
-+    w._inflight[fut2] = {  # type: ignore[index]
-+        "task_id": "b",
-+        "inbox_path": inbox_b,
-+        "created_at": 1.0,
-+        "submit_at_wall": 1.1,
-+    }
-+
-+    # Should not raise KeyError; should clear/recreate and return.
-+    w._recreate_pool = MagicMock(wraps=w._recreate_pool)  # type: ignore[method-assign]
-+    w._drain_done()
-+    assert w._recreate_pool.called
-+    # After recreate, inflight must be empty (no leftover stale futures).
-+    assert w._inflight == {}
-+    # First task should have an outbox error written
-+    assert (tmp_path / "outbox" / "a.json").exists()
-+
-+
-+def test_drain_done_pop_missing_is_safe(tmp_path: Path):
-+    w = FSRewardWorker(root=tmp_path, shard=0, host="worker-0", concurrency=2)
-+    (tmp_path / "outbox").mkdir(parents=True, exist_ok=True)
-+    # empty inflight — drain is no-op
-+    w._drain_done()
-+    assert w._inflight == {}
-diff --git a/tests/utils_fs_reward_fn.py b/tests/utils_fs_reward_fn.py
-new file mode 100644
-index 0000000..4a3e026
---- /dev/null
-+++ b/tests/utils_fs_reward_fn.py
++++ b/areal/reward/simple_answer.py
 @@ -0,0 +1,10 @@
 +# SPDX-License-Identifier: Apache-2.0
-+"""Picklable reward fn for shared FS worker unit tests (no math_verify)."""
++"""Lightweight reward fn for shared FS CPU smoke (no math_verify)."""
 +
 +
 +def simple_answer_reward_fn(
@@ -1977,3 +1658,751 @@ index 0000000..4a3e026
 +    if answer is None:
 +        return 0.0
 +    return 1.0 if str(answer) in str(completions) else 0.0
+diff --git a/areal/trainer/ppo/actor.py b/areal/trainer/ppo/actor.py
+index 0da0455..2d1f5ec 100644
+--- a/areal/trainer/ppo/actor.py
++++ b/areal/trainer/ppo/actor.py
+@@ -38,6 +38,13 @@ from areal.utils.perf_tracer import trace_perf
+ from areal.v2.training_service.controller.controller import (
+     GatewayTrainController,
+ )
++from sao.tbrm import (
++    PromptValueConfig,
++    PromptValueModel,
++    load_prompt_value_model,
++    ri_tbrm_packed_loss,
++    ri_tbrm_valid_sequence_count,
++)
+ 
+ logger = logging.getLogger("PPOActor")
+ 
+@@ -67,6 +73,33 @@ class PPOActor:
+ 
+         self.m2_threshold = config.m2_threshold
+ 
++        self.ri_tbrm_enabled = config.ri_tbrm.enabled
++        self.value_model: torch.nn.Module | None = None
++        self.value_metadata: dict[str, Any] = {}
++        if self.ri_tbrm_enabled:
++            if config.ri_tbrm.use_sao_value:
++                from sao.frozen_critic import FrozenSAOValue
++                value_model = FrozenSAOValue(config.ri_tbrm.value_checkpoint, self.kl_ctl)
++            else:
++                value_model, self.value_metadata = load_prompt_value_model(
++                    config.ri_tbrm.value_checkpoint
++                )
++                if isinstance(value_model, PromptValueModel):
++                    if value_model.config.dim != config.ri_tbrm.value_dim:
++                        raise ValueError("ri_tbrm.value_dim does not match the value checkpoint")
++                    if value_model.config.hash_seed != config.ri_tbrm.value_hash_seed:
++                        raise ValueError("ri_tbrm.value_hash_seed does not match the value checkpoint")
++            device = getattr(engine, "device", torch.device("cpu"))
++            value_model.to(device)
++            value_model.eval().requires_grad_(False)
++            self.value_model = value_model
++            logger.info(
++                "RI-TBRM enabled: beta=%s frozen_value=%s metadata=%s",
++                self.kl_ctl,
++                config.ri_tbrm.value_checkpoint,
++                self.value_metadata,
++            )
++
+         # Log critical GSPO/GRPO configuration for reproducibility
+         self._log_configuration()
+ 
+@@ -140,6 +172,28 @@ class PPOActor:
+             aggregate_fn=lambda xs: torch.cat(xs, dim=-1),
+         )
+ 
++    @torch.no_grad()
++    def compute_tbrm_logp(self, data: list[dict[str, Any]]):
++        """Return reference logprobs and TBRM log partitions per trajectory."""
++        packed = batched_call(
++            self._compute_tbrm_logp,
++            data,
++        )
++        result = []
++        for item in packed:
++            if item.ndim != 2 or item.shape[-1] != 2:
++                raise ValueError("RI-TBRM reference forward must return [seq_len, 2]")
++            result.append((item[..., 0], item[..., 1]))
++        return result
++
++    def _compute_tbrm_logp(self, data: dict[str, Any]) -> torch.Tensor:
++        self.engine.eval()
++        return self.engine.forward(
++            input_=data,
++            aggregate_fn=lambda xs: torch.cat(xs, dim=-1),
++            return_log_partition=True,
++        )
++
+     @trace_perf("ppo_actor.compute_advantages", category="compute")
+     def compute_advantages(self, data: list[dict[str, Any]]) -> list[dict[str, Any]]:
+         return batched_call(self._compute_advantages, data, pass_meta=True)
+@@ -167,6 +221,9 @@ class PPOActor:
+                 max_response_length=self.config.max_new_tokens,
+             )
+ 
++        if self.ri_tbrm_enabled:
++            return self._compute_ri_tbrm_advantages(data)
++
+         # Reward Scaling
+         reward_score = data["rewards"]
+         reward_score = (reward_score + self.reward_bias) * self.reward_scaling
+@@ -259,12 +316,79 @@ class PPOActor:
+ 
+         return data
+ 
++    def _compute_ri_tbrm_advantages(self, data: dict[str, Any]) -> dict[str, Any]:
++        """Align async rollout tensors and attach frozen RI-TBRM anchors."""
++        if self.value_model is None:
++            raise RuntimeError("RI-TBRM value model was not loaded")
++        required = ["ref_logp", "tbrm_u_ref"]
++        missing = [key for key in required if key not in data]
++        if missing:
++            raise ValueError(f"RI-TBRM missing trainer fields: {missing}")
++
++        original_loss_mask = data["loss_mask"].bool()
++        attention_mask = data["attention_mask"].bool()
++        prompt_mask = attention_mask & ~original_loss_mask
++        loss_mask = torch.roll(original_loss_mask.float(), shifts=-1, dims=-1)
++
++        # Inference logprobs are stored on generated-token indices.  AReaL's
++        # engine predicts token t from position t-1, so shift behavior logprobs.
++        # Reference logprobs already come from the train engine and are aligned.
++        old_logp = torch.roll(data["logprobs"], shifts=-1, dims=-1).float() * loss_mask
++        ref_logp = data["ref_logp"].float() * loss_mask
++        data["logprobs"] = old_logp
++        data["ref_logp"] = ref_logp
++        data["loss_mask"] = loss_mask
++
++        with torch.no_grad():
++            value_baseline = torch.cat([self.value_model(ids, mask) for ids, mask in zip(
++                data["input_ids"].split(4), prompt_mask.split(4)
++            )]).float()
++            u_ref_full = data["tbrm_u_ref"].float()
++            positions = torch.arange(loss_mask.shape[1], device=loss_mask.device)
++            positions = positions.expand_as(loss_mask)
++            first = torch.where(
++                loss_mask.bool(), positions, torch.full_like(positions, loss_mask.shape[1])
++            ).min(dim=1).values
++            valid = first < loss_mask.shape[1]
++            if not valid.all():
++                raise ValueError("RI-TBRM requires at least one response token per trajectory")
++            batch_index = torch.arange(loss_mask.shape[0], device=loss_mask.device)
++            u_ref = u_ref_full[batch_index, first].detach()
++
++        # AReaL's microbatch splitter only partitions token-aligned tensors
++        # (numel == batch * seqlen).  Store the anchors and reward at the first
++        # response position of a token-aligned tensor so every microbatch gets
++        # its own slice; the packed loss gathers them at ``first``.
++        rewards = data["rewards"].float().detach().reshape(-1)
++        if rewards.numel() != loss_mask.shape[0]:
++            raise ValueError("RI-TBRM rewards must contain one scalar per trajectory")
++        tbrm_v = torch.zeros_like(loss_mask, dtype=torch.float32)
++        tbrm_u_ref = torch.zeros_like(tbrm_v)
++        tbrm_reward = torch.zeros_like(tbrm_v)
++        tbrm_v[batch_index, first] = value_baseline.detach()
++        tbrm_u_ref[batch_index, first] = u_ref
++        tbrm_reward[batch_index, first] = rewards
++        data["tbrm_v"] = tbrm_v
++        data["tbrm_u_ref"] = tbrm_u_ref
++        data["tbrm_reward"] = tbrm_reward
++        data["traj_reward"] = rewards
++        # Compatibility placeholders for generic trainer logging/checkpoint code.
++        zeros = torch.zeros_like(old_logp)
++        data["advantages"] = zeros
++        data["returns"] = zeros
++        data["kl_rewards"] = zeros
++        data["tot_rewards"] = zeros
++        return data
++
+     @trace_perf("ppo_actor.ppo_update", category="compute")
+     @stats_tracker.scope_func_wrapper("ppo_actor")
+     def ppo_update(self, data: list[dict[str, Any]]) -> None:
+         batched_call(self._ppo_update, data, unpack=False)
+ 
+     def _ppo_update(self, data: dict[str, Any]) -> None:
++        if self.ri_tbrm_enabled:
++            self._ri_tbrm_ppo_update(data)
++            return
+         attn_mask = data["attention_mask"]
+         loss_mask = data["loss_mask"]
+         reward_score = data["rewards"]
+@@ -376,6 +486,42 @@ class PPOActor:
+                 )
+                 stats_tracker.scalar(**train_stat)
+ 
++    def _ri_tbrm_ppo_update(self, data: dict[str, Any]) -> None:
++        """One RI-TBRM optimizer step through the normal AReaL train engine."""
++        attn_mask = data["attention_mask"]
++        loss_mask = data["loss_mask"].bool()
++        reward_score = data["rewards"].float()
++        seqlens = attn_mask.sum(-1)
++        stats_tracker.denominator(
++            n_seqs=torch.ones_like(reward_score, dtype=torch.bool),
++            correct_n_seqs=(reward_score > 0),
++            incorrect_n_seqs=(reward_score <= 0),
++            n_valid_tokens=loss_mask,
++        )
++        stats_tracker.stat(
++            task_reward=reward_score,
++            seq_len=seqlens.float(),
++            denominator="n_seqs",
++        )
++        stats_tracker.scalar(ri_tbrm_beta=self.kl_ctl)
++
++        # These PPO-only fields are not consumed by the RI-TBRM loss.
++        for key in ["advantages", "returns", "kl_rewards", "tot_rewards"]:
++            data.pop(key, None)
++        self.engine.train()
++        mb_inputs = split_padded_tensor_dict_into_mb_list(
++            data,
++            mb_spec=MicroBatchSpec(n_mbs=self.config.ppo_n_minibatches),
++        )
++        with stats_tracker.scope("update"):
++            for mb in mb_inputs.mbs:
++                train_stat = self.engine.train_batch(
++                    mb,
++                    loss_fn=functools.partial(ri_tbrm_loss_fn, beta=self.kl_ctl, learn_value_correction=self.config.ri_tbrm.learn_value_correction),
++                    loss_weight_fn=ri_tbrm_valid_sequence_count,
++                )
++                stats_tracker.scalar(**train_stat)
++
+ 
+ class PPOActorController(TrainController):
+     def compute_logp(self, *args, **kwargs):
+@@ -383,6 +529,11 @@ class PPOActorController(TrainController):
+             "compute_logp", *args, rpc_meta={"broadcast": True}, **kwargs
+         )
+ 
++    def compute_tbrm_logp(self, *args, **kwargs):
++        return self._custom_function_call(
++            "compute_tbrm_logp", *args, rpc_meta={"broadcast": True}, **kwargs
++        )
++
+     def compute_advantages(self, *args, **kwargs):
+         return self._custom_function_call(
+             "compute_advantages", *args, rpc_meta={"broadcast": True}, **kwargs
+@@ -417,6 +568,36 @@ class PPOActorControllerV2(GatewayTrainController):
+         self._gateway_post("/ppo/actor/update", payload)
+ 
+ 
++def ri_tbrm_loss_fn(
++    logprobs: torch.Tensor,
++    entropy: torch.Tensor,
++    input_data: dict,
++    log_partition: torch.Tensor,
++    beta: float,
++    learn_value_correction: bool = True,
++    vocab_min_logits: torch.Tensor | None = None,
++    vocab_max_logits: torch.Tensor | None = None,
++    vocab_mean_logits: torch.Tensor | None = None,
++    vocab_norm_logits: torch.Tensor | None = None,
++):
++    """Packed RI-TBRM objective called by FSDP/Megatron train engines."""
++    del entropy, vocab_min_logits, vocab_max_logits
++    del vocab_mean_logits, vocab_norm_logits
++    loss, metrics = ri_tbrm_packed_loss(logprobs, log_partition, input_data, beta=beta, learn_value_correction=learn_value_correction)
++    stats_tracker.denominator(n_seqs=metrics["valid"])
++    stats_tracker.stat(
++        ri_tbrm_residual=metrics["residual"].float(),
++        ri_tbrm_value=metrics["value"].float(),
++        ri_tbrm_u_theta=metrics["u_theta"].float(),
++        ri_tbrm_u_ref=metrics["u_ref"].float(),
++        ri_tbrm_sequence_log_ratio=metrics["sequence_log_ratio"].float(),
++        ri_tbrm_value_baseline=metrics["value_baseline"].float(),
++        denominator="n_seqs",
++    )
++    stats_tracker.scalar(ri_tbrm_loss=float(loss.detach()))
++    return loss
++
++
+ def grpo_loss_fn(
+     logprobs: torch.Tensor,
+     entropy: torch.Tensor,
+@@ -576,6 +757,10 @@ def grpo_loss_fn(
+         dual_clip_ratio=stat["dual_clip_mask"].float(),
+         denominator="n_valid_tokens",
+     )
++    # Explicit scalar aliases for Phase2 compare reports / repro-todo.
++    _pg = stat["loss"]
++    if isinstance(_pg, torch.Tensor) and _pg.numel() > 0:
++        stats_tracker.scalar(pg_loss=float(_pg.detach().float().mean().item()))
+     if "behave_imp_weight" in stat:
+         stats_tracker.denominator(unclipped_behave_tokens=stat["behave_mask"])
+         stats_tracker.stat(
+@@ -584,7 +769,11 @@ def grpo_loss_fn(
+             denominator="unclipped_behave_tokens",
+         )
+     if "filtered_fraction" in stat:
+-        stats_tracker.scalar(rs_filtered_fraction=stat["filtered_fraction"])
++        _mask_ratio = float(stat["filtered_fraction"])
++        stats_tracker.scalar(
++            rs_filtered_fraction=_mask_ratio,
++            **{"dis/mask_ratio": _mask_ratio},
++        )
+ 
+     if vocab_min_logits is not None and vocab_max_logits is not None:
+         stats_tracker.stat(
+diff --git a/areal/trainer/ppo/critic.py b/areal/trainer/ppo/critic.py
+index 05f83c7..121f439 100644
+--- a/areal/trainer/ppo/critic.py
++++ b/areal/trainer/ppo/critic.py
+@@ -62,16 +62,17 @@ class PPOCritic:
+             data,
+             mb_spec=MicroBatchSpec(n_mbs=self.config.ppo_n_minibatches),
+         )
+-        for mb in mb_inputs.mbs:
+-            train_stat = self.engine.train_batch(
+-                mb,
+-                loss_fn=functools.partial(
+-                    ppo_loss_fn,
+-                    eps_clip=self.config.eps_clip,
+-                ),
+-                loss_weight_fn=lambda x: x["loss_mask"].count_nonzero(),
+-            )
+-            stats_tracker.scalar(**train_stat)
++        with stats_tracker.scope("update"):
++            for mb in mb_inputs.mbs:
++                train_stat = self.engine.train_batch(
++                    mb,
++                    loss_fn=functools.partial(
++                        ppo_loss_fn,
++                        eps_clip=self.config.eps_clip,
++                    ),
++                    loss_weight_fn=lambda x: x["loss_mask"].count_nonzero(),
++                )
++                stats_tracker.scalar(**train_stat)
+ 
+ 
+ class PPOCriticController(TrainController):
+@@ -137,6 +138,9 @@ def ppo_loss_fn(
+         clip_ratio=stat["clip_mask"].float(),
+         denominator="n_valid_tokens",
+     )
++    _vl = stat["loss"]
++    if isinstance(_vl, torch.Tensor) and _vl.numel() > 0:
++        stats_tracker.scalar(value_loss=float(_vl.detach().float().mean().item()))
+ 
+     clip_mask = stat["clip_mask"]
+     clipped_new_value = torch.where(clip_mask, value.detach(), 0.0)
+diff --git a/areal/trainer/rl_trainer.py b/areal/trainer/rl_trainer.py
+index ef89734..a9293fb 100644
+--- a/areal/trainer/rl_trainer.py
++++ b/areal/trainer/rl_trainer.py
+@@ -310,7 +310,13 @@ class PPOTrainer:
+         )
+ 
+         self.eval_rollout = None
+-        if not self._online_mode:
++        # Skip eval rollout when there is no validation set — avoids a second
++        # proxy fleet that is unused and can stall single-controller startups.
++        if (
++            not self._online_mode
++            and config.valid_dataset is not None
++            and valid_dataset is not None
++        ):
+             self.eval_rollout = self._init_rollout(
+                 config.rollout, is_eval=True, lora_path=initial_lora_path
+             )
+@@ -659,9 +665,15 @@ class PPOTrainer:
+                         args={"global_step": global_step},
+                     ),
+                 ):
+-                    ref_logps = self.ref.compute_logp(rollout_batch)
+-                    for traj, logp in zip(rollout_batch, ref_logps):
+-                        traj["ref_logp"] = logp
++                    if config.actor.ri_tbrm.enabled:
++                        ref_outputs = self.ref.compute_tbrm_logp(rollout_batch)
++                        for traj, (logp, log_partition) in zip(rollout_batch, ref_outputs):
++                            traj["ref_logp"] = logp
++                            traj["tbrm_u_ref"] = log_partition
++                    else:
++                        ref_logps = self.ref.compute_logp(rollout_batch)
++                        for traj, logp in zip(rollout_batch, ref_logps):
++                            traj["ref_logp"] = logp
+                     self.ref.get_device_stats().log("ref logp")
+                 if self._should_offload_ref:
+                     self._offload_model(self.ref, role="ref")
+@@ -756,7 +768,10 @@ class PPOTrainer:
+                         args={"global_step": global_step},
+                     ),
+                 ):
+-                    self.critic.ppo_update(adv_batch)
++                    # SAO: faster critic updates (K>1). Default 1 preserves stock AReaL.
++                    critic_k = max(1, int(os.environ.get("SAO_CRITIC_K", "1")))
++                    for _ in range(critic_k):
++                        self.critic.ppo_update(adv_batch)
+                     self.critic.step_lr_scheduler()
+                     self.critic.get_device_stats().log("ppo critic update")
+                 if self._should_offload_critic:
+@@ -1185,6 +1200,7 @@ class PPOTrainer:
+             global_step,
+             tokenizer=self.tokenizer,
+             processor=self.processor,
++            name="actor",
+         )
+         if self.critic is not None:
+             self.saver.save(
+@@ -1282,6 +1298,8 @@ class PPOTrainer:
+         # Upload statistics to the logger (e.g., wandb)
+         stats = self.actor.export_stats()
+         stats.update(self.rollout.export_stats())
++        if self.critic is not None:
++            stats.update(self.critic.export_stats())
+         if self.eval_rollout is not None:
+             stats.update(self.eval_rollout.export_stats())
+         self.stats_logger.commit(epoch, epoch_step, global_step, stats)
+diff --git a/areal/utils/data.py b/areal/utils/data.py
+index 1560742..26747f3 100644
+--- a/areal/utils/data.py
++++ b/areal/utils/data.py
+@@ -4,6 +4,7 @@
+ # Copyright (c) 2023, Tri Dao.
+ 
+ import copy
++from collections import deque
+ from collections.abc import Callable, Iterator, Sequence
+ from dataclasses import dataclass
+ from typing import Any, NamedTuple
+@@ -1386,6 +1387,7 @@ class Normalization:
+     Supports independent specification of normalization level for mean and std:
+     - "batch": normalize across entire batch (with optional all_reduce in distributed setting)
+     - "group": normalize within fixed-size groups
++    - "running": subtract sliding-window mean of recent batch means (baseline)
+     - None: no centering or no std scaling
+     """
+ 
+@@ -1396,6 +1398,8 @@ class Normalization:
+         self.std_unbiased = config.std_unbiased
+         self.group_size = config.group_size
+         self.eps = config.eps
++        self.running_window = getattr(config, "running_window", 128)
++        self._running_means: deque[float] = deque(maxlen=self.running_window)
+ 
+     def _build_group_slices(
+         self, bs: int, group_sizes: list[int] | None
+@@ -1484,6 +1488,23 @@ class Normalization:
+                         reduce_group=None,
+                     )
+                 mean[s] = group_mean.expand_as(xx)
++        elif self.mean_level == "running":
++            batch_mean = self._compute_mean(
++                x,
++                loss_mask,
++                high_precision=high_precision,
++                leave_one_out=False,
++                all_reduce=True,
++                reduce_group=reduce_group,
++            )
++            # Scalar batch mean → sliding window; use prior window as baseline.
++            bm = float(batch_mean.detach().float().reshape(-1)[0].item())
++            if len(self._running_means) == 0:
++                baseline = bm
++            else:
++                baseline = sum(self._running_means) / len(self._running_means)
++            self._running_means.append(bm)
++            mean = torch.full_like(x, baseline)
+         else:  # mean_level == "none"
+             mean = torch.zeros_like(x)
+ 
+diff --git a/areal/utils/functional/__init__.py b/areal/utils/functional/__init__.py
+index b09c6af..bdfc73e 100644
+--- a/areal/utils/functional/__init__.py
++++ b/areal/utils/functional/__init__.py
+@@ -13,6 +13,7 @@ from areal.utils.functional.functional import (
+     sapo_loss_fn,
+ )
+ from areal.utils.functional.vocab_parallel import (
++    gather_log_partition,
+     gather_logprobs,
+     gather_logprobs_entropy,
+ )
+@@ -30,6 +31,7 @@ __all__ = [
+     "reward_overlong_penalty",
+     "sapo_loss_fn",
+     # vocab_parallel.py
++    "gather_log_partition",
+     "gather_logprobs",
+     "gather_logprobs_entropy",
+ ]
+diff --git a/areal/utils/functional/vocab_parallel.py b/areal/utils/functional/vocab_parallel.py
+index 34bf7df..1bb6757 100644
+--- a/areal/utils/functional/vocab_parallel.py
++++ b/areal/utils/functional/vocab_parallel.py
+@@ -81,6 +81,72 @@ def _chunked_gather_logprobs_entropy(
+     return _chunked_apply(fn, logits, labels, chunk_size)
+ 
+ 
++class _VocabParallelLogPartition(torch.autograd.Function):
++    """Vocabulary-parallel ``logsumexp(logits / temperature)``.
++
++    The output is replicated across tensor-parallel ranks.  Backward deliberately
++    does *not* all-reduce ``grad_output``: each rank owns a disjoint vocabulary
++    shard and the local derivative is ``softmax_local / temperature``.
++    """
++
++    @staticmethod
++    def forward(
++        ctx,
++        vocab_parallel_logits: torch.Tensor,
++        temperature: float,
++        tp_group: dist.ProcessGroup,
++    ) -> torch.Tensor:
++        scaled = vocab_parallel_logits.float() / temperature
++        local_max = scaled.max(dim=-1).values
++        dist.all_reduce(local_max, op=dist.ReduceOp.MAX, group=tp_group)
++        local_exp_sum = (scaled - local_max.unsqueeze(-1)).exp().sum(dim=-1)
++        dist.all_reduce(local_exp_sum, op=dist.ReduceOp.SUM, group=tp_group)
++        softmax = (scaled - local_max.unsqueeze(-1)).exp() / local_exp_sum.unsqueeze(-1)
++        ctx.save_for_backward(softmax)
++        ctx.temperature = temperature
++        return local_max + local_exp_sum.log()
++
++    @staticmethod
++    def backward(ctx, grad_output: torch.Tensor):
++        (softmax,) = ctx.saved_tensors
++        grad_input = grad_output.unsqueeze(-1) * softmax / ctx.temperature
++        return grad_input, None, None
++
++
++def _gather_log_partition(
++    logits: torch.Tensor,
++    temperature: float = 1.0,
++    tp_group: dist.ProcessGroup | None = None,
++) -> torch.Tensor:
++    if logits.ndim != 2:
++        raise ValueError("logits must have shape [tokens, vocab]")
++    if temperature <= 0:
++        raise ValueError("temperature must be positive")
++    if tp_group is None:
++        return torch.logsumexp(logits.float() / temperature, dim=-1)
++    return _VocabParallelLogPartition.apply(logits, temperature, tp_group)
++
++
++def gather_log_partition(
++    logits: torch.Tensor,
++    temperature: float = 1.0,
++    tp_group: dist.ProcessGroup | None = None,
++    chunk_size: int = 1024,
++) -> torch.Tensor:
++    """Compute the TBRM log partition in memory-bounded token chunks."""
++
++    if chunk_size < 1:
++        raise ValueError("chunk_size must be positive")
++    if logits.shape[0] == 0:
++        return torch.empty(0, dtype=torch.float32, device=logits.device)
++    return torch.cat(
++        [
++            _gather_log_partition(logits[start : start + chunk_size], temperature, tp_group)
++            for start in range(0, logits.shape[0], chunk_size)
++        ]
++    )
++
++
+ class _VocabParallelLogProbs(torch.autograd.Function):
+     """Compute log probabilities when logits are sharded on the vocab dimension.
+ 
+diff --git a/areal/utils/recover.py b/areal/utils/recover.py
+index 9af81b7..18c0701 100644
+--- a/areal/utils/recover.py
++++ b/areal/utils/recover.py
+@@ -309,8 +309,22 @@ class RecoverHandler:
+             stats_logger.load_state_dict(recover_info.stats_logger_info)
+             dataloader.load_state_dict(recover_info.dataloader_info)
+ 
+-            for name, engine_ in normalized_engine.items():
+-                self._load_checkpoint(engine_, name=name)
++            # SAO_RECOVER_STEP_ONLY=1: keep step/stats/dataloader counters but skip
++            # dcp load (e.g. topo changed d26→d16; weights come from actor.path HF).
++            step_only = os.environ.get("SAO_RECOVER_STEP_ONLY", "").strip() in (
++                "1",
++                "true",
++                "True",
++                "yes",
++            )
++            if step_only:
++                logger.warning(
++                    "SAO_RECOVER_STEP_ONLY: skipping recover dcp load; "
++                    "using actor.path HF weights and recover step counters only."
++                )
++            else:
++                for name, engine_ in normalized_engine.items():
++                    self._load_checkpoint(engine_, name=name)
+             global_step = recover_info.last_step_info.global_step
+ 
+             if inference_engine is not None:
+@@ -411,6 +425,17 @@ def check_if_auto_recover(config: RecoverConfig) -> bool:
+             logger.warning(msg)
+             return False
+ 
++        step_only = os.environ.get("SAO_RECOVER_STEP_ONLY", "").strip() in (
++            "1",
++            "true",
++            "True",
++            "yes",
++        )
++        if step_only:
++            logger.warning(
++                "SAO_RECOVER_STEP_ONLY: treating recover_info as valid without dcp."
++            )
++            return True
+         save_root = Saver.get_save_root(experiment_name, trial_name, fileroot)
+         for name in os.listdir(save_root):
+             if not os.path.isdir(os.path.join(save_root, name)):
+diff --git a/areal/utils/stats_logger.py b/areal/utils/stats_logger.py
+index 220e6d3..5091b36 100644
+--- a/areal/utils/stats_logger.py
++++ b/areal/utils/stats_logger.py
+@@ -7,10 +7,14 @@ from dataclasses import asdict
+ 
+ import swanlab
+ import torch.distributed as dist
+-import trackio
+ import wandb
+ from tensorboardX import SummaryWriter
+ 
++try:
++    import trackio
++except ImportError:
++    trackio = None
++
+ from areal.api import FinetuneSpec
+ from areal.api.cli_args import BaseExperimentConfig, StatsLoggerConfig
+ from areal.utils import logging
+@@ -98,6 +102,10 @@ class StatsLogger:
+         self._trackio_enabled = False
+         trackio_config = self.config.trackio
+         if trackio_config.mode != "disabled":
++            if trackio is None:
++                raise ImportError(
++                    "Trackio logging is enabled, but trackio dependencies are unavailable"
++                )
+             trackio.init(
+                 project=trackio_config.project or self.config.experiment_name,
+                 name=trackio_config.name or self.config.trial_name,
+diff --git a/areal/workflow/rlvr.py b/areal/workflow/rlvr.py
+index aa8e28a..25770fa 100644
+--- a/areal/workflow/rlvr.py
++++ b/areal/workflow/rlvr.py
+@@ -9,13 +9,13 @@ from transformers import PreTrainedTokenizerFast
+ 
+ from areal import workflow_context
+ from areal.api import (
+-    AsyncRewardWrapper,
+     InferenceEngine,
+     ModelRequest,
+     ModelResponse,
+     RolloutWorkflow,
+ )
+-from areal.api.cli_args import GenerationHyperparameters
++from areal.api.cli_args import GenerationHyperparameters, RewardConfig
++from areal.api.reward_api import build_async_reward_executor
+ from areal.utils import logging, stats_tracker
+ from areal.utils.dynamic_import import import_from_string
+ from areal.utils.hf_utils import apply_chat_template
+@@ -59,8 +59,10 @@ class RLVRWorkflow(RolloutWorkflow):
+         | str = default_get_input_ids_fn,
+         data_extract_prompt_fn: Callable[[dict[str, Any]], Any]
+         | str = default_data_extract_prompt_fn,
++        reward_config: RewardConfig | None = None,
+     ):
+         self.reward_fn = reward_fn
++        self.reward_config = reward_config
+         self.tokenizer = tokenizer
+         if isinstance(self.tokenizer, str):
+             from areal.utils.hf_utils import load_hf_tokenizer
+@@ -69,8 +71,25 @@ class RLVRWorkflow(RolloutWorkflow):
+             self.tokenizer = tokenizer
+         self.gconfig = gconfig.new_with_stop_and_pad_token_ids(self.tokenizer)
+         self.enable_thinking = enable_thinking
+-        if not isinstance(reward_fn, str):
+-            self.async_reward_fn = AsyncRewardWrapper(reward_fn)
++        self._reward_fn_path: str | None = (
++            reward_fn if isinstance(reward_fn, str) else None
++        )
++        backend = (
++            getattr(reward_config, "backend", "local") if reward_config else "local"
++        )
++        if backend == "fs_shard":
++            if not isinstance(reward_fn, str):
++                raise TypeError(
++                    "RLVRWorkflow with reward.backend=fs_shard requires "
++                    "reward_fn as an import path string"
++                )
++            self.async_reward_fn = build_async_reward_executor(
++                reward_fn, reward_config
++            )
++        elif not isinstance(reward_fn, str):
++            self.async_reward_fn = build_async_reward_executor(
++                reward_fn, reward_config
++            )
+         # Support string paths for get_input_ids_fn
+         if isinstance(get_input_ids_fn, str):
+             get_input_ids_fn = import_from_string(get_input_ids_fn)
+@@ -87,16 +106,7 @@ class RLVRWorkflow(RolloutWorkflow):
+         prompt_str: str,
+         task_data: dict[str, Any],
+     ) -> float:
+-        """Decode completion and compute reward.
+-
+-        Traces reward phase execution for SessionTracer. Decodes output tokens
+-        to string, calls async reward function, and logs metric to stats tracker.
+-
+-        Returns
+-        -------
+-        float
+-            Reward value.
+-        """
++        """Decode completion and compute reward."""
+         completions_str = self.tokenizer.decode(resp.output_tokens)
+         reward = await self.async_reward_fn(
+             prompt_str,
+@@ -116,17 +126,7 @@ class RLVRWorkflow(RolloutWorkflow):
+         prompt_str: str,
+         task_data: dict[str, Any],
+     ) -> tuple[ModelResponse, float]:
+-        """Generate one sample and compute its reward.
+-
+-        Registers a new session for this sample, calls engine.agenerate,
+-        computes reward, and logs metrics. SessionTracer automatically
+-        tracks generate and reward phases via @trace_session decorators.
+-
+-        Returns
+-        -------
+-        tuple[ModelResponse, float]
+-            Model response and reward value.
+-        """
++        """Generate one sample and compute its reward."""
+         async with atrace_session_phase("generate"):
+             resp = await engine.agenerate(req)
+ 
+@@ -139,10 +139,12 @@ class RLVRWorkflow(RolloutWorkflow):
+     async def arun_episode(
+         self, engine: InferenceEngine, data: dict[str, Any]
+     ) -> dict[str, torch.Tensor]:
+-        # NOTE: load reward function dynamically if given as string
+-        if isinstance(self.reward_fn, str):
+-            self.reward_fn = import_from_string(self.reward_fn)
+-            self.async_reward_fn = AsyncRewardWrapper(self.reward_fn)
++        # Local backend: load reward function dynamically if given as string.
++        # shared FS backend already constructed the client in __init__.
++        if not hasattr(self, "async_reward_fn"):
++            self.async_reward_fn = build_async_reward_executor(
++                self.reward_fn, self.reward_config
++            )
+ 
+         input_ids = self.get_input_ids_fn(
+             self.data_extract_prompt_fn(data),
+@@ -158,10 +160,8 @@ class RLVRWorkflow(RolloutWorkflow):
+ 
+         prompt_str = self.tokenizer.decode(input_ids)
+ 
+-        # Generate single response and compute reward
+         resp, reward = await self._collect_samples(engine, req, prompt_str, data)
+ 
+-        # Build result tensor dict with batch dim 1
+         seq = resp.input_tokens + resp.output_tokens
+         logprobs = [0.0] * resp.input_len + resp.output_logprobs
+         loss_mask = [0] * resp.input_len + [1] * resp.output_len

@@ -164,7 +164,8 @@ and [`docs/experiments/ri-tbrm-beta0p002.md`](docs/experiments/ri-tbrm-beta0p002
 
 The RI β=0.02 training run had a large mid-run 5 s verifier-timeout rate;
 the timeout-corrected curve is essentially flat (last-50 0.4255), matching the
-final 0.4236 eval. The β=0.002 reward-scale run reached 0.4963.
+final 0.4236 eval. The β=0.002 reward-scale run reached 0.4963; its exact config
+is [`configs/phase2_hard_ri_tbrm_beta0p002_newloss_batch320.yaml`](configs/phase2_hard_ri_tbrm_beta0p002_newloss_batch320.yaml).
 
 ### Reward curves
 

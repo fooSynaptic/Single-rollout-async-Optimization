@@ -156,6 +156,11 @@ prompts × 8 samples at final eval:
 | RI-TBRM β=0.02, 500 | 0.4236 | 0.4131–0.4339 | +0.0362 |
 | RI-TBRM β=0.002 / reward-scale loss, 500 | 0.4963 | 0.4856–0.5067 | +0.1089 |
 
+The exact ~0.5 run is
+[`configs/phase2_hard_ri_tbrm_beta0p002_newloss_batch320.yaml`](../configs/phase2_hard_ri_tbrm_beta0p002_newloss_batch320.yaml):
+β=0.002, reward-scale loss, no DIS, 320 prompts/step, 500 steps,
+`flex_attention`, frozen `PromptMeanValue` baseline.
+
 Curves:
 
 - [SAO batch-320 500-step reward](figures/sao-batch320-500step-reward.png)

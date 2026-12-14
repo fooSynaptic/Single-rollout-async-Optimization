@@ -6,6 +6,8 @@ DIS ablation and completed separately as
 
 ## Setup
 
+- Exact config:
+  [`configs/phase2_hard_ri_tbrm_beta0p002_newloss_batch320.yaml`](../../configs/phase2_hard_ri_tbrm_beta0p002_newloss_batch320.yaml)
 - β: **0.002**
 - DIS: **off** (`ri_tbrm.dis_enabled=false`)
 - Loss: reward-scale residual

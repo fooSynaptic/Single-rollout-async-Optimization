@@ -13,6 +13,7 @@ from .tbrm import (
     ri_tbrm_components,
     ri_tbrm_packed_loss,
     ri_tbrm_valid_sequence_count,
+    suffix_tbrm_loss,
     tbrm_log_partition,
 )
 
@@ -34,5 +35,6 @@ __all__ = [
     "ri_tbrm_components",
     "ri_tbrm_packed_loss",
     "ri_tbrm_valid_sequence_count",
+    "suffix_tbrm_loss",
     "tbrm_log_partition",
 ]

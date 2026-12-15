@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import os
 import tempfile
 from collections.abc import Mapping, Sequence
@@ -518,6 +517,66 @@ def _first_response_indices_packed(
     return first_global.clamp_max(loss_mask.numel() - 1), valid
 
 
+def suffix_tbrm_loss(
+    logprobs: torch.Tensor,
+    log_partition: torch.Tensor,
+    input_data: Mapping[str, torch.Tensor],
+    *,
+    beta: float,
+    learn_value_correction: bool = True,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    mask = input_data["loss_mask"].bool()
+    if beta <= 0:
+        raise ValueError("beta must be positive")
+    if logprobs.shape != mask.shape or log_partition.shape != mask.shape:
+        raise ValueError("Actor outputs and loss_mask must have the same shape")
+    for key in ("ref_logp", "tbrm_u_ref", "tbrm_v_reward", "tbrm_reward"):
+        if input_data[key].shape != mask.shape:
+            raise ValueError(f"{key} must be aligned with loss_mask")
+    if mask.ndim == 2:
+        batch, width = mask.shape
+        cu = torch.arange(batch + 1, device=mask.device) * width
+    elif mask.ndim == 1 and "cu_seqlens" in input_data:
+        cu = input_data["cu_seqlens"].to(device=mask.device, dtype=torch.long)
+    else:
+        raise ValueError("Expected [batch, tokens] or packed tokens with cu_seqlens")
+    first, valid = _first_response_indices_packed(mask.flatten(), cu)
+    lengths = cu.diff()
+    counts = torch.segment_reduce(mask.float().flatten(), "sum", lengths=lengths).clamp_min(1)
+    ratio = logprobs.float() - input_data["ref_logp"].detach().float()
+    rewards = input_data["tbrm_reward"].detach().float()
+    steps = torch.stack((ratio, rewards), dim=-1).masked_fill(~mask.unsqueeze(-1), 0)
+    if mask.ndim == 2:
+        suffixes = steps.flip(1).cumsum(1).flip(1)
+    else:
+        suffixes = torch.cat([
+            trajectory.flip(0).cumsum(0).flip(0)
+            for trajectory in steps.split(lengths.tolist())
+        ])
+    suffix_log_ratio, returns = suffixes.unbind(-1)
+    anchor = input_data["tbrm_v_reward"].detach().float()
+    correction: torch.Tensor | float = 0.0
+    if learn_value_correction:
+        correction = log_partition.float() - input_data["tbrm_u_ref"].detach().float()
+    residual = anchor + beta * (correction + suffix_log_ratio) - returns
+    residual = residual.masked_fill(~mask, 0)
+    squared = torch.segment_reduce(residual.square().flatten(), "sum", lengths=lengths)
+    loss = 0.5 * (squared / counts).sum() / valid.sum().clamp_min(1)
+    with torch.no_grad():
+        flat = residual.flatten()
+        grad_scale = beta / counts
+        metrics = {
+            "valid": valid,
+            "value_reward": (anchor + beta * correction).masked_fill(~mask, 0),
+            "residual_reward": residual,
+            "suffix_log_ratio": suffix_log_ratio.masked_fill(~mask, 0),
+            "logp_grad_first_abs": flat[first].abs() * grad_scale * valid,
+            "logp_grad_last_abs": torch.segment_reduce(flat, "sum", lengths=lengths).abs()
+            * grad_scale,
+        }
+    return loss, metrics
+
+
 def ri_tbrm_components(
     logprobs: torch.Tensor,
     log_partition: torch.Tensor,
@@ -810,6 +869,7 @@ __all__ = [
     "ri_tbrm_components",
     "ri_tbrm_packed_loss",
     "ri_tbrm_valid_sequence_count",
+    "suffix_tbrm_loss",
     "tbrm_log_partition",
     "value_metrics",
     "write_json",

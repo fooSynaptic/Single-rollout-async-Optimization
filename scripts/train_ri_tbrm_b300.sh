@@ -10,14 +10,17 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 export SAO_WS=${SAO_WS:-$ROOT} AREAL_ROOT=${AREAL_ROOT:-$ROOT/vendor/AReaL}
 export PYTHON=${PYTHON:-$AREAL_ROOT/.venv/bin/python}
-mode=${1:-train}
-case "$mode" in train|fixed|sao|render) ;; *) echo 'usage: train_ri_tbrm_b300.sh [train|fixed|sao|render]' >&2; exit 2;; esac
+action=${1:-train}
+mode=$action
+if [[ "$action" == render ]]; then mode=${2:-train}; fi
+case "$mode" in train|fixed|sao) ;; *) echo 'usage: train_ri_tbrm_b300.sh [render] [train|fixed|sao]' >&2; exit 2;; esac
 export MODEL_ROOT=${MODEL_ROOT:?set MODEL_ROOT to the directory containing Qwen3-4B-Instruct-2507}
 export ADMIN_API_KEY=${ADMIN_API_KEY:-local-sao}
-export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0,1} NUM_GPUS=2 SAO_CRITIC_K=2
+export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0,1} NUM_GPUS=2
+if [[ "$mode" == sao ]]; then export SAO_CRITIC_K=2; fi
 export STOP_RAY_AFTER=1
 tag=${RUN_ID:-$(date +%Y%m%d_%H%M%S)}
-out="$SAO_WS/experiments/b300-comparison/$mode-$tag"
+out="$SAO_WS/experiments/b300-comparison/$action-$tag"
 mkdir -p "$out"
 export LOG_DIR="$out/logs"
 "$PYTHON" - "$mode" "$out" "$tag" <<'PY'
@@ -40,6 +43,9 @@ if name=='ri_tbrm':
     use_sao=source=='sao'
     if use_sao:
         path=Path(os.environ['SAO_VALUE_DIR']).resolve()
+        d['experiment_name'] = 'suffix-' + d['experiment_name']
+        d['rollout']['max_head_offpolicyness'] = 0
+        d['actor']['attn_impl'] = d['ref']['attn_impl'] = 'flex_attention'
     else:
         default=Path(os.environ['SAO_VALUE_DIR'])/'value.pt' if 'SAO_VALUE_DIR' in os.environ else Path('value.pt')
         path=Path(os.getenv('RI_TBRM_VALUE_CHECKPOINT',default)).resolve()
@@ -50,28 +56,31 @@ for k in ('MODEL_ROOT','SAO_WS','ADMIN_API_KEY'):
     cfg=cfg.replace('${'+k+'}',os.environ[k])
 Path(out,'train.yaml').write_text(cfg)
 PY
-if [[ "$mode" == render ]]; then echo "$out/train.yaml"; exit 0; fi
-"$PYTHON" - "$mode" <<'PY'
-import os,sys,json
+if [[ "$action" == render ]]; then echo "$out/train.yaml"; exit 0; fi
+if [[ "$mode" != sao ]] && ! grep -q 'prepare_ri_tbrm_batch' "$AREAL_ROOT/areal/trainer/ppo/actor.py"; then
+    echo 'Apply the AReaL patches with bash scripts/bootstrap_areal.sh' >&2
+    exit 1
+fi
+"$PYTHON" - "$out/train.yaml" <<'PY'
+import json, sys
 from pathlib import Path
 import torch
-from areal.api.cli_args import RITBRMConfig
+import yaml
 assert torch.cuda.device_count()==2 and all('B300' in torch.cuda.get_device_name(i) for i in (0,1)), 'Allocate two visible B300 GPUs'
-assert hasattr(RITBRMConfig(),'use_sao_value'), 'Apply the bundled AReaL patch'
-actor=Path(os.environ['MODEL_ROOT'])/'Qwen3-4B-Instruct-2507'
+config = yaml.safe_load(Path(sys.argv[1]).read_text())['actor']
+actor = Path(config['path'])
 a=json.loads((actor/'config.json').read_text())
-source=os.getenv('RI_TBRM_VALUE_SOURCE','sao')
-if sys.argv[1]!='sao' and source=='sao':
-    v=json.loads((Path(os.environ['SAO_VALUE_DIR'])/'config.json').read_text())
+objective = config.get('ri_tbrm')
+if objective and objective['use_sao_value']:
+    v=json.loads((Path(objective['value_checkpoint'])/'config.json').read_text())
     assert all(v.get(k)==a.get(k) for k in ('model_type','hidden_size','num_hidden_layers','vocab_size')), 'Use the trained critic from the matching Qwen3-4B SAO experiment'
-elif sys.argv[1]!='sao':
+elif objective:
     from sao.tbrm import load_prompt_value_model
-    default=Path(os.environ['SAO_VALUE_DIR'])/'value.pt' if 'SAO_VALUE_DIR' in os.environ else Path('value.pt')
-    checkpoint=Path(os.getenv('RI_TBRM_VALUE_CHECKPOINT',default)).resolve()
+    checkpoint = Path(objective['value_checkpoint'])
     value,meta=load_prompt_value_model(checkpoint)
     value.assert_frozen()
     assert meta.get('frozen') is True and meta.get('trainer_optimizer_includes_value') is False
-    assert abs(float(meta['beta'])-0.002)<1e-12, 'Value checkpoint beta must match the training beta'
+    assert abs(float(meta['beta'])-config['kl_ctl'])<1e-12, 'Value checkpoint beta must match the training beta'
     print('PROMPT_VALUE_OK',checkpoint,type(value).__name__)
 PY
 if [[ ! -e "${MATH_DATA:-$SAO_WS/data/gsm8k_hard}" ]]; then

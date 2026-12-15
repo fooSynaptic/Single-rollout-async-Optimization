@@ -563,6 +563,41 @@ def prepare_ri_tbrm_batch(
     return data
 
 
+@torch.no_grad()
+def sao_token_advantages(
+    data: Mapping[str, torch.Tensor],
+    loss_mask: torch.Tensor,
+    reward_score: torch.Tensor,
+    *,
+    beta: float,
+) -> dict[str, torch.Tensor]:
+    mask = loss_mask.bool()
+    if not mask.any(dim=1).all():
+        raise ValueError("SAO token requires at least one action per trajectory")
+    ratio = data["prox_logp"].float() - data["ref_logp"].float()
+    correction = data["tbrm_u_prox"].float() - data["tbrm_u_ref"].float()
+    targets = reward_score.float().reshape(-1, 1) - beta * (correction + ratio)
+    targets = targets.masked_fill(~mask, 0)
+    advantages = (targets - data["values"].float()).masked_fill(~mask, 0)
+    return {
+        "advantages": advantages,
+        "returns": targets,
+        "sao_u_grad": -beta * advantages,
+        "kl_rewards": -beta * ratio.masked_fill(~mask, 0),
+        "tot_rewards": targets,
+    }
+
+
+def sao_partition_loss(
+    log_partition: torch.Tensor,
+    input_data: Mapping[str, torch.Tensor],
+) -> torch.Tensor:
+    mask = input_data["loss_mask"].bool()
+    coefficient = input_data["sao_u_grad"].detach()
+    correction = log_partition.float() - input_data["tbrm_u_ref"].detach().float()
+    return (coefficient * correction).masked_fill(~mask, 0).sum() / mask.sum().clamp_min(1)
+
+
 def suffix_tbrm_loss(
     logprobs: torch.Tensor,
     log_partition: torch.Tensor,
@@ -918,6 +953,8 @@ __all__ = [
     "ri_tbrm_components",
     "ri_tbrm_packed_loss",
     "ri_tbrm_valid_sequence_count",
+    "sao_partition_loss",
+    "sao_token_advantages",
     "suffix_tbrm_loss",
     "tbrm_log_partition",
     "value_metrics",

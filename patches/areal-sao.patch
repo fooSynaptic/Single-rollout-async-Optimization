@@ -1659,24 +1659,25 @@ index 0000000..95492c8
 +        return 0.0
 +    return 1.0 if str(answer) in str(completions) else 0.0
 diff --git a/areal/trainer/ppo/actor.py b/areal/trainer/ppo/actor.py
-index 0da0455..2d1f5ec 100644
+index 0da0455..4544a96 100644
 --- a/areal/trainer/ppo/actor.py
 +++ b/areal/trainer/ppo/actor.py
-@@ -38,6 +38,13 @@ from areal.utils.perf_tracer import trace_perf
+@@ -38,6 +38,14 @@ from areal.utils.perf_tracer import trace_perf
  from areal.v2.training_service.controller.controller import (
      GatewayTrainController,
  )
 +from sao.tbrm import (
-+    PromptValueConfig,
 +    PromptValueModel,
 +    load_prompt_value_model,
++    prepare_ri_tbrm_batch,
 +    ri_tbrm_packed_loss,
 +    ri_tbrm_valid_sequence_count,
++    suffix_tbrm_loss,
 +)
  
  logger = logging.getLogger("PPOActor")
  
-@@ -67,6 +73,33 @@ class PPOActor:
+@@ -67,6 +75,31 @@ class PPOActor:
  
          self.m2_threshold = config.m2_threshold
  
@@ -1686,7 +1687,7 @@ index 0da0455..2d1f5ec 100644
 +        if self.ri_tbrm_enabled:
 +            if config.ri_tbrm.use_sao_value:
 +                from sao.frozen_critic import FrozenSAOValue
-+                value_model = FrozenSAOValue(config.ri_tbrm.value_checkpoint, self.kl_ctl)
++                value_model = FrozenSAOValue(config.ri_tbrm.value_checkpoint)
 +            else:
 +                value_model, self.value_metadata = load_prompt_value_model(
 +                    config.ri_tbrm.value_checkpoint
@@ -1696,8 +1697,6 @@ index 0da0455..2d1f5ec 100644
 +                        raise ValueError("ri_tbrm.value_dim does not match the value checkpoint")
 +                    if value_model.config.hash_seed != config.ri_tbrm.value_hash_seed:
 +                        raise ValueError("ri_tbrm.value_hash_seed does not match the value checkpoint")
-+            device = getattr(engine, "device", torch.device("cpu"))
-+            value_model.to(device)
 +            value_model.eval().requires_grad_(False)
 +            self.value_model = value_model
 +            logger.info(
@@ -1710,116 +1709,42 @@ index 0da0455..2d1f5ec 100644
          # Log critical GSPO/GRPO configuration for reproducibility
          self._log_configuration()
  
-@@ -140,6 +172,28 @@ class PPOActor:
+@@ -140,6 +173,22 @@ class PPOActor:
              aggregate_fn=lambda xs: torch.cat(xs, dim=-1),
          )
  
 +    @torch.no_grad()
 +    def compute_tbrm_logp(self, data: list[dict[str, Any]]):
 +        """Return reference logprobs and TBRM log partitions per trajectory."""
-+        packed = batched_call(
-+            self._compute_tbrm_logp,
-+            data,
-+        )
-+        result = []
-+        for item in packed:
-+            if item.ndim != 2 or item.shape[-1] != 2:
-+                raise ValueError("RI-TBRM reference forward must return [seq_len, 2]")
-+            result.append((item[..., 0], item[..., 1]))
-+        return result
++        outputs = batched_call(self._compute_tbrm_logp, data)
++        return [(item["ref_logp"], item["tbrm_u_ref"]) for item in outputs]
 +
-+    def _compute_tbrm_logp(self, data: dict[str, Any]) -> torch.Tensor:
++    def _compute_tbrm_logp(self, data: dict[str, Any]) -> dict[str, torch.Tensor]:
 +        self.engine.eval()
-+        return self.engine.forward(
++        result = self.engine.forward(
 +            input_=data,
-+            aggregate_fn=lambda xs: torch.cat(xs, dim=-1),
++            aggregate_fn=torch.cat,
 +            return_log_partition=True,
 +        )
++        logp, partition = result.unbind(-1)
++        return {"ref_logp": logp, "tbrm_u_ref": partition}
 +
      @trace_perf("ppo_actor.compute_advantages", category="compute")
      def compute_advantages(self, data: list[dict[str, Any]]) -> list[dict[str, Any]]:
          return batched_call(self._compute_advantages, data, pass_meta=True)
-@@ -167,6 +221,9 @@ class PPOActor:
+@@ -167,6 +216,11 @@ class PPOActor:
                  max_response_length=self.config.max_new_tokens,
              )
  
 +        if self.ri_tbrm_enabled:
-+            return self._compute_ri_tbrm_advantages(data)
++            if self.value_model is None:
++                raise RuntimeError("RI-TBRM value model was not loaded")
++            return prepare_ri_tbrm_batch(data, self.value_model)
 +
          # Reward Scaling
          reward_score = data["rewards"]
          reward_score = (reward_score + self.reward_bias) * self.reward_scaling
-@@ -259,12 +316,79 @@ class PPOActor:
- 
-         return data
- 
-+    def _compute_ri_tbrm_advantages(self, data: dict[str, Any]) -> dict[str, Any]:
-+        """Align async rollout tensors and attach frozen RI-TBRM anchors."""
-+        if self.value_model is None:
-+            raise RuntimeError("RI-TBRM value model was not loaded")
-+        required = ["ref_logp", "tbrm_u_ref"]
-+        missing = [key for key in required if key not in data]
-+        if missing:
-+            raise ValueError(f"RI-TBRM missing trainer fields: {missing}")
-+
-+        original_loss_mask = data["loss_mask"].bool()
-+        attention_mask = data["attention_mask"].bool()
-+        prompt_mask = attention_mask & ~original_loss_mask
-+        loss_mask = torch.roll(original_loss_mask.float(), shifts=-1, dims=-1)
-+
-+        # Inference logprobs are stored on generated-token indices.  AReaL's
-+        # engine predicts token t from position t-1, so shift behavior logprobs.
-+        # Reference logprobs already come from the train engine and are aligned.
-+        old_logp = torch.roll(data["logprobs"], shifts=-1, dims=-1).float() * loss_mask
-+        ref_logp = data["ref_logp"].float() * loss_mask
-+        data["logprobs"] = old_logp
-+        data["ref_logp"] = ref_logp
-+        data["loss_mask"] = loss_mask
-+
-+        with torch.no_grad():
-+            value_baseline = torch.cat([self.value_model(ids, mask) for ids, mask in zip(
-+                data["input_ids"].split(4), prompt_mask.split(4)
-+            )]).float()
-+            u_ref_full = data["tbrm_u_ref"].float()
-+            positions = torch.arange(loss_mask.shape[1], device=loss_mask.device)
-+            positions = positions.expand_as(loss_mask)
-+            first = torch.where(
-+                loss_mask.bool(), positions, torch.full_like(positions, loss_mask.shape[1])
-+            ).min(dim=1).values
-+            valid = first < loss_mask.shape[1]
-+            if not valid.all():
-+                raise ValueError("RI-TBRM requires at least one response token per trajectory")
-+            batch_index = torch.arange(loss_mask.shape[0], device=loss_mask.device)
-+            u_ref = u_ref_full[batch_index, first].detach()
-+
-+        # AReaL's microbatch splitter only partitions token-aligned tensors
-+        # (numel == batch * seqlen).  Store the anchors and reward at the first
-+        # response position of a token-aligned tensor so every microbatch gets
-+        # its own slice; the packed loss gathers them at ``first``.
-+        rewards = data["rewards"].float().detach().reshape(-1)
-+        if rewards.numel() != loss_mask.shape[0]:
-+            raise ValueError("RI-TBRM rewards must contain one scalar per trajectory")
-+        tbrm_v = torch.zeros_like(loss_mask, dtype=torch.float32)
-+        tbrm_u_ref = torch.zeros_like(tbrm_v)
-+        tbrm_reward = torch.zeros_like(tbrm_v)
-+        tbrm_v[batch_index, first] = value_baseline.detach()
-+        tbrm_u_ref[batch_index, first] = u_ref
-+        tbrm_reward[batch_index, first] = rewards
-+        data["tbrm_v"] = tbrm_v
-+        data["tbrm_u_ref"] = tbrm_u_ref
-+        data["tbrm_reward"] = tbrm_reward
-+        data["traj_reward"] = rewards
-+        # Compatibility placeholders for generic trainer logging/checkpoint code.
-+        zeros = torch.zeros_like(old_logp)
-+        data["advantages"] = zeros
-+        data["returns"] = zeros
-+        data["kl_rewards"] = zeros
-+        data["tot_rewards"] = zeros
-+        return data
-+
-     @trace_perf("ppo_actor.ppo_update", category="compute")
-     @stats_tracker.scope_func_wrapper("ppo_actor")
-     def ppo_update(self, data: list[dict[str, Any]]) -> None:
+@@ -265,6 +319,9 @@ class PPOActor:
          batched_call(self._ppo_update, data, unpack=False)
  
      def _ppo_update(self, data: dict[str, Any]) -> None:
@@ -1829,7 +1754,7 @@ index 0da0455..2d1f5ec 100644
          attn_mask = data["attention_mask"]
          loss_mask = data["loss_mask"]
          reward_score = data["rewards"]
-@@ -376,6 +486,42 @@ class PPOActor:
+@@ -376,6 +433,46 @@ class PPOActor:
                  )
                  stats_tracker.scalar(**train_stat)
  
@@ -1864,7 +1789,11 @@ index 0da0455..2d1f5ec 100644
 +            for mb in mb_inputs.mbs:
 +                train_stat = self.engine.train_batch(
 +                    mb,
-+                    loss_fn=functools.partial(ri_tbrm_loss_fn, beta=self.kl_ctl, learn_value_correction=self.config.ri_tbrm.learn_value_correction),
++                    loss_fn=functools.partial(
++                        ri_tbrm_loss_fn,
++                        beta=self.kl_ctl,
++                        learn_value_correction=self.config.ri_tbrm.learn_value_correction,
++                    ),
 +                    loss_weight_fn=ri_tbrm_valid_sequence_count,
 +                )
 +                stats_tracker.scalar(**train_stat)
@@ -1872,7 +1801,7 @@ index 0da0455..2d1f5ec 100644
  
  class PPOActorController(TrainController):
      def compute_logp(self, *args, **kwargs):
-@@ -383,6 +529,11 @@ class PPOActorController(TrainController):
+@@ -383,6 +480,11 @@ class PPOActorController(TrainController):
              "compute_logp", *args, rpc_meta={"broadcast": True}, **kwargs
          )
  
@@ -1884,7 +1813,7 @@ index 0da0455..2d1f5ec 100644
      def compute_advantages(self, *args, **kwargs):
          return self._custom_function_call(
              "compute_advantages", *args, rpc_meta={"broadcast": True}, **kwargs
-@@ -417,6 +568,36 @@ class PPOActorControllerV2(GatewayTrainController):
+@@ -417,6 +519,68 @@ class PPOActorControllerV2(GatewayTrainController):
          self._gateway_post("/ppo/actor/update", payload)
  
  
@@ -1903,10 +1832,38 @@ index 0da0455..2d1f5ec 100644
 +    """Packed RI-TBRM objective called by FSDP/Megatron train engines."""
 +    del entropy, vocab_min_logits, vocab_max_logits
 +    del vocab_mean_logits, vocab_norm_logits
-+    loss, metrics = ri_tbrm_packed_loss(logprobs, log_partition, input_data, beta=beta, learn_value_correction=learn_value_correction)
++    if "tbrm_v_reward" in input_data:
++        loss, metrics = suffix_tbrm_loss(
++            logprobs, log_partition, input_data,
++            beta=beta, learn_value_correction=learn_value_correction,
++        )
++        stats_tracker.denominator(
++            n_seqs=metrics["valid"], n_suffixes=input_data["loss_mask"].bool()
++        )
++        stats_tracker.stat(
++            ri_tbrm_residual_reward=metrics["residual_reward"],
++            ri_tbrm_value_reward=metrics["value_reward"],
++            ri_tbrm_suffix_log_ratio=metrics["suffix_log_ratio"],
++            ri_tbrm_value_baseline_reward=input_data["tbrm_v_reward"].float(),
++            denominator="n_suffixes",
++        )
++        stats_tracker.stat(
++            ri_tbrm_loss=metrics["trajectory_loss"],
++            ri_tbrm_logp_grad_first_abs=metrics["logp_grad_first_abs"],
++            ri_tbrm_logp_grad_last_abs=metrics["logp_grad_last_abs"],
++            denominator="n_seqs",
++        )
++        return loss
++
++    loss, metrics = ri_tbrm_packed_loss(
++        logprobs, log_partition, input_data,
++        beta=beta, learn_value_correction=learn_value_correction,
++    )
 +    stats_tracker.denominator(n_seqs=metrics["valid"])
 +    stats_tracker.stat(
 +        ri_tbrm_residual=metrics["residual"].float(),
++        ri_tbrm_residual_reward=metrics["residual_reward"].float(),
++        ri_tbrm_reward_ref=metrics["reward_ref"].float(),
 +        ri_tbrm_value=metrics["value"].float(),
 +        ri_tbrm_u_theta=metrics["u_theta"].float(),
 +        ri_tbrm_u_ref=metrics["u_ref"].float(),
@@ -1914,14 +1871,18 @@ index 0da0455..2d1f5ec 100644
 +        ri_tbrm_value_baseline=metrics["value_baseline"].float(),
 +        denominator="n_seqs",
 +    )
-+    stats_tracker.scalar(ri_tbrm_loss=float(loss.detach()))
++    stats_tracker.scalar(
++        ri_tbrm_loss=float(loss.detach()),
++        ri_tbrm_logp_ratio_raw=float(metrics["logp_ratio_raw_mean"].detach()),
++        ri_tbrm_logp_ratio_rolled=float(metrics["logp_ratio_rolled_mean"].detach()),
++    )
 +    return loss
 +
 +
  def grpo_loss_fn(
      logprobs: torch.Tensor,
      entropy: torch.Tensor,
-@@ -576,6 +757,10 @@ def grpo_loss_fn(
+@@ -576,6 +740,10 @@ def grpo_loss_fn(
          dual_clip_ratio=stat["dual_clip_mask"].float(),
          denominator="n_valid_tokens",
      )
@@ -1932,7 +1893,7 @@ index 0da0455..2d1f5ec 100644
      if "behave_imp_weight" in stat:
          stats_tracker.denominator(unclipped_behave_tokens=stat["behave_mask"])
          stats_tracker.stat(
-@@ -584,7 +769,11 @@ def grpo_loss_fn(
+@@ -584,7 +752,11 @@ def grpo_loss_fn(
              denominator="unclipped_behave_tokens",
          )
      if "filtered_fraction" in stat:

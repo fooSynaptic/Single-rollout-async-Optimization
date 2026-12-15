@@ -9,6 +9,7 @@ Built on [AReaL](https://github.com/inclusionAI/AReaL). This repository packages
 
 - **SAO**: single-rollout (G=1) + critic (K=2) + **DIS** + skip-obs GAE — helpers in [`sao/`](sao/)
 - **RI-TBRM**: frozen offline prompt-value baseline + trajectory Bellman residual — [`sao/tbrm.py`](sao/tbrm.py), [`docs/ri-tbrm.md`](docs/ri-tbrm.md)
+- **[SAO suffix TBRM](docs/suffix-tbrm-261215.md)** uses a frozen reward-unit value for each action state. This is the default for the B300 launcher with an SAO checkpoint.
 - **Baselines**: GRPO, GRPO+DIS (G=8 / G=1), running-mean — configs in [`configs/`](configs/)
 - **AReaL integration**: [`patches/areal-sao.patch`](patches/areal-sao.patch) (DIS metrics, running-mean norm, critic K, sharded reward)
 - **Packed-attention logprob fix**: [`patches/areal-ri-tbrm-fixes.patch`](patches/areal-ri-tbrm-fixes.patch) fixes the rollout-vs-train logprob mismatch (see [Q7](#q7-rollout-and-training-logprobs-differ-by-orders-of-magnitude))

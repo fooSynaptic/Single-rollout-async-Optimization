@@ -42,8 +42,11 @@ apply_patch() {
 # The second patch modifies files that the first one also touches, so a plain
 # reverse-check cannot tell whether the stack is already applied.  Use stable
 # markers from each patch instead.
-if grep -q "RI-TBRM enabled" "$AREAL_ROOT/areal/trainer/ppo/actor.py"; then
+if grep -q "prepare_ri_tbrm_batch" "$AREAL_ROOT/areal/trainer/ppo/actor.py"; then
   echo "base SAO/RI-TBRM patch already applied: ${PATCHES[0]}"
+elif grep -q "RI-TBRM enabled" "$AREAL_ROOT/areal/trainer/ppo/actor.py"; then
+  echo "Existing AReaL checkout lacks suffix TBRM. Set AREAL_ROOT to a fresh directory." >&2
+  exit 1
 else
   apply_patch "${PATCHES[0]}"
 fi

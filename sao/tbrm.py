@@ -41,6 +41,8 @@ from typing import Any
 import torch
 from torch import nn
 
+from .frozen_critic import FrozenSAOValue
+
 _FORMAT_VERSION = 1
 _MEAN_FORMAT_VERSION = 1
 _VALUE_KIND_PROMPT_MODEL = "prompt_value_model"
@@ -517,6 +519,50 @@ def _first_response_indices_packed(
     return first_global.clamp_max(loss_mask.numel() - 1), valid
 
 
+@torch.no_grad()
+def prepare_ri_tbrm_batch(
+    data: dict[str, Any], value_model: nn.Module
+) -> dict[str, Any]:
+    attention = data["attention_mask"].bool()
+    actions = data["loss_mask"].bool() & attention
+    mask = torch.nn.functional.pad(actions[:, 1:], (0, 1)) & attention
+    first, valid = _first_response_indices_padded(mask)
+    if not valid.all():
+        raise ValueError("RI-TBRM requires at least one response token per trajectory")
+    rewards = data["rewards"].detach().float().reshape(-1)
+    if rewards.numel() != mask.size(0):
+        raise ValueError("RI-TBRM requires one reward per trajectory")
+    for key in ("ref_logp", "tbrm_u_ref", "input_ids"):
+        if key not in data or data[key].shape != mask.shape:
+            raise ValueError(f"RI-TBRM requires token-aligned {key}")
+
+    use_sao = isinstance(value_model, FrozenSAOValue)
+    value_mask = attention if use_sao else attention & ~actions
+    value_model.to(data["input_ids"].device)
+    values = torch.cat([
+        value_model(ids, keep)
+        for ids, keep in zip(data["input_ids"].split(4), value_mask.split(4), strict=True)
+    ]).float()
+    data["loss_mask"] = mask.float()
+    if "logprobs" in data:
+        data["logprobs_raw"] = data["logprobs"].float()
+        data["logprobs"] = data["logprobs_raw"].roll(-1, dims=1).masked_fill(~mask, 0)
+    data["ref_logp"] = data["ref_logp"].float().masked_fill(~mask, 0)
+    data["tbrm_u_ref"] = data["tbrm_u_ref"].float().masked_fill(~mask, 0)
+    zeros = torch.zeros_like(data["loss_mask"])
+    if use_sao:
+        data["tbrm_v_reward"] = values.masked_fill(~mask, 0)
+        reward_position = mask.size(1) - 1 - mask.flip(1).int().argmax(dim=1)
+    else:
+        data["tbrm_v"] = zeros.scatter(1, first[:, None], values[:, None])
+        reward_position = first
+    data["tbrm_reward"] = zeros.scatter(1, reward_position[:, None], rewards[:, None])
+    data["traj_reward"] = rewards
+    for key in ("advantages", "returns", "kl_rewards", "tot_rewards"):
+        data[key] = zeros
+    return data
+
+
 def suffix_tbrm_loss(
     logprobs: torch.Tensor,
     log_partition: torch.Tensor,
@@ -561,12 +607,14 @@ def suffix_tbrm_loss(
     residual = anchor + beta * (correction + suffix_log_ratio) - returns
     residual = residual.masked_fill(~mask, 0)
     squared = torch.segment_reduce(residual.square().flatten(), "sum", lengths=lengths)
-    loss = 0.5 * (squared / counts).sum() / valid.sum().clamp_min(1)
+    trajectory_loss = 0.5 * squared / counts
+    loss = trajectory_loss.sum() / valid.sum().clamp_min(1)
     with torch.no_grad():
         flat = residual.flatten()
         grad_scale = beta / counts
         metrics = {
             "valid": valid,
+            "trajectory_loss": trajectory_loss.detach(),
             "value_reward": (anchor + beta * correction).masked_fill(~mask, 0),
             "residual_reward": residual,
             "suffix_log_ratio": suffix_log_ratio.masked_fill(~mask, 0),
@@ -865,6 +913,7 @@ __all__ = [
     "PromptValueConfig",
     "PromptValueModel",
     "load_prompt_value_model",
+    "prepare_ri_tbrm_batch",
     "prompt_features",
     "ri_tbrm_components",
     "ri_tbrm_packed_loss",

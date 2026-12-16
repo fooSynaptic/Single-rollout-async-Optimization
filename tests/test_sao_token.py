@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from sao.tbrm import prepare_sao_token_batch, sao_partition_loss
+from sao.tbrm import PromptMeanValue, prepare_sao_token_batch, sao_partition_loss
 
 
 class StateValues(torch.nn.Module):
@@ -61,6 +61,46 @@ def test_sao_token_uses_each_suffix_with_frozen_state_values():
     torch.testing.assert_close(logits.grad, expected_logits)
     assert anchor.values.grad is None
     assert ref_logits.grad is None and rewards.grad is None
+
+
+def test_sao_token_uses_per_prompt_reward_ref_baseline_from_table():
+    beta = 0.002
+    attention = torch.tensor(
+        [[1, 1, 1, 1, 1, 0], [1, 1, 1, 1, 0, 0]], dtype=torch.bool
+    )
+    original_response = torch.tensor(
+        [[0, 0, 1, 1, 1, 0], [0, 1, 1, 1, 0, 0]], dtype=torch.bool
+    )
+    actions = torch.roll(original_response, shifts=-1, dims=-1)
+    actions[:, -1] = False
+    zeros = torch.zeros(2, 6)
+    data = dict(
+        input_ids=torch.tensor([[1, 2, 3, 4, 5, 0], [5, 6, 7, 8, 0, 0]]),
+        attention_mask=attention,
+        prox_logp=zeros,
+        ref_logp=zeros,
+        tbrm_u_prox=zeros,
+        tbrm_u_ref=zeros,
+        loss_mask=original_response,
+    )
+    model = PromptMeanValue(
+        keys=[[1, 2], [5]],
+        values=[250.0, 100.0],
+        counts=[8, 8],
+        fallback=50.0,
+    )
+    result = prepare_sao_token_batch(
+        data, model, actions, torch.tensor([1.0, 0.0]), beta=beta
+    )
+    expected = torch.zeros(2, 6)
+    expected[0, actions[0]] = beta * 250.0
+    expected[1, actions[1]] = beta * 100.0
+    torch.testing.assert_close(result["tbrm_v_reward"], expected)
+    torch.testing.assert_close(
+        result["advantages"][actions],
+        torch.tensor([0.5, 0.5, 0.5, -0.2, -0.2, -0.2]),
+    )
+    assert all(not x.requires_grad for x in result.values())
 
 
 def test_masked_suffix_and_u_gradient_survive_advantage_normalization():

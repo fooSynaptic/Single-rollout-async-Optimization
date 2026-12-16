@@ -5,6 +5,9 @@
 #   RI_TBRM_VALUE_SOURCE=sao    use the SAO critic in SAO_VALUE_DIR (default)
 #   RI_TBRM_VALUE_SOURCE=mean   use PromptMeanValue / PromptValueModel checkpoint
 #   RI_TBRM_VALUE_CHECKPOINT=   explicit value.pt path for non-sao sources
+# Baseline for sao-token:
+#   SAO_TOKEN_BASELINE=sao        frozen per-state V_SAO from SAO_VALUE_DIR (default)
+#   SAO_TOKEN_BASELINE=reward_ref per-prompt reward_ref checkpoint in SAO_VALUE_DIR
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
@@ -44,15 +47,22 @@ if mode == 'sao-token':
     beta = float(os.getenv('SAO_TOKEN_BETA', '0.002'))
     if not math.isfinite(beta) or beta <= 0:
         raise SystemExit('SAO_TOKEN_BETA must be positive and finite')
+    baseline = os.getenv('SAO_TOKEN_BASELINE', 'sao')
+    if baseline not in ('sao', 'reward_ref'):
+        raise SystemExit('SAO_TOKEN_BASELINE must be sao or reward_ref')
     if not os.getenv('SAO_VALUE_DIR'):
-        raise SystemExit('Set SAO_VALUE_DIR to the frozen SAO checkpoint for sao-token')
+        if baseline == 'sao':
+            raise SystemExit('Set SAO_VALUE_DIR to the frozen SAO checkpoint for sao-token')
+        raise SystemExit('Set SAO_VALUE_DIR to the stored reward_ref value checkpoint for sao-token')
     path = Path(os.environ['SAO_VALUE_DIR']).resolve()
-    d['experiment_name'] = 'frozen-token-' + d['experiment_name']
+    if baseline == 'sao':
+        d['experiment_name'] = 'frozen-token-' + d['experiment_name']
+        ri_tbrm = {'use_sao_value': True, 'value_checkpoint': str(path)}
+    else:
+        d['experiment_name'] = 'rewardref-token-' + d['experiment_name']
+        ri_tbrm = {'use_sao_value': False, 'value_checkpoint': str(path)}
     d.pop('critic')
-    d['actor'].update(
-        sao_token=True, kl_ctl=beta,
-        ri_tbrm={'use_sao_value': True, 'value_checkpoint': str(path)},
-    )
+    d['actor'].update(sao_token=True, kl_ctl=beta, ri_tbrm=ri_tbrm)
     d['ref']['temperature'] = '${actor.temperature}'
 elif name=='ri_tbrm':
     source=os.getenv('RI_TBRM_VALUE_SOURCE','sao')
@@ -84,7 +94,7 @@ import json, sys
 from pathlib import Path
 import torch
 import yaml
-assert torch.cuda.device_count()==2 and all('B300' in torch.cuda.get_device_name(i) for i in (0,1)), 'Allocate two visible B300 GPUs'
+assert torch.cuda.device_count()==2, 'Allocate two visible GPUs'
 config = yaml.safe_load(Path(sys.argv[1]).read_text())['actor']
 actor = Path(config['path'])
 a=json.loads((actor/'config.json').read_text())

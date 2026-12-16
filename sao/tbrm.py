@@ -595,7 +595,18 @@ def prepare_sao_token_batch(
     correction = data["tbrm_u_prox"].float() - data["tbrm_u_ref"].float()
     targets = reward_score.float().reshape(-1, 1) - beta * (correction + _suffix_sum(ratio))
     targets = targets.masked_fill(~mask, 0)
-    values = _frozen_values(value_model, data["input_ids"], data["attention_mask"].bool())
+    attention = data["attention_mask"].bool()
+    if isinstance(value_model, (PromptMeanValue, PromptValueModel)):
+        # Prompt-level reward_ref baseline: v(x) is stored in reward/beta
+        # units; convert to reward units and broadcast over each response.
+        original_response = data["loss_mask"].bool() & attention
+        prompt_mask = attention & ~original_response
+        raw_values = value_model(data["input_ids"], prompt_mask).float()
+        if raw_values.ndim != 1:
+            raise ValueError("prompt-level value model must return one value per prompt")
+        values = (float(beta) * raw_values)[:, None].expand_as(mask.float())
+    else:
+        values = _frozen_values(value_model, data["input_ids"], attention)
     values = values.masked_fill(~mask, 0)
     advantages = targets - values
     return {

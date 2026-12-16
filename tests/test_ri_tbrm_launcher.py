@@ -68,37 +68,44 @@ def test_b300_render(tmp_path: Path, launch_env: dict[str, str], source: str | N
         assert actor["attn_impl"] == config["ref"]["attn_impl"] == "flex_attention"
 
 
-def test_online_token_keeps_sao_training_settings(launch_env: dict[str, str]) -> None:
+def test_frozen_token_keeps_sao_training_settings(tmp_path: Path, launch_env: dict[str, str]) -> None:
     sao = render(launch_env, "sao")
+    checkpoint = tmp_path / "sao"
+    launch_env["SAO_VALUE_DIR"] = checkpoint.as_posix()
     token = render(launch_env, "sao-token")
-    assert token["experiment_name"] != sao["experiment_name"]
+    assert token["experiment_name"] == "frozen-token-" + sao["experiment_name"]
     assert token["trial_name"] != sao["trial_name"]
-    assert token["actor"] == dict(sao["actor"], sao_token=True, kl_ctl=0.002)
-    assert not token["actor"].get("ri_tbrm", {}).get("enabled", False)
-    assert token["critic"] == sao["critic"]
-    assert token["critic"]["ppo_n_minibatches"] == 1
+    assert token["actor"] == dict(
+        sao["actor"], sao_token=True, kl_ctl=0.002,
+        ri_tbrm={"use_sao_value": True, "value_checkpoint": str(checkpoint)},
+    )
+    assert "critic" not in token
+    assert sao["critic"]["is_critic"]
     assert token["ref"] == dict(sao["ref"], temperature="${actor.temperature}")
     assert token["rollout"] == sao["rollout"]
 
 
-def test_online_token_critic_and_beta(tmp_path: Path, launch_env: dict[str, str]) -> None:
+def test_frozen_token_uses_sao_head_directly(tmp_path: Path, launch_env: dict[str, str]) -> None:
     critic = tmp_path / "critic"
-    launch_env.update(SAO_VALUE_DIR=critic.as_posix(), SAO_TOKEN_BETA="0.02")
-    config = render(launch_env, "sao-token")
-    assert Path(config["critic"]["path"]) == critic
-    assert config["actor"]["kl_ctl"] == 0.02
+    launch_env.update(SAO_VALUE_DIR=critic.as_posix(), SAO_TOKEN_BETA="0.02", RI_TBRM_VALUE_SOURCE="mean")
     critic.mkdir()
     (critic / "value_head.pt").touch()
     config = render(launch_env, "sao-token")
-    assert Path(config["critic"]["path"]) == (
-        tmp_path / "experiments/b300-comparison/render-test/critic-init"
-    )
+    assert Path(config["actor"]["ri_tbrm"]["value_checkpoint"]) == critic
+    assert config["actor"]["kl_ctl"] == 0.02
+    assert "critic" not in config
     assert not (critic / "config.json").exists()
 
 
+def test_frozen_token_requires_value_directory(launch_env: dict[str, str]) -> None:
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        render(launch_env, "sao-token")
+    assert "SAO_VALUE_DIR" in error.value.stderr
+
+
 @pytest.mark.parametrize("beta", ["0", "nan"])
-def test_online_token_invalid_beta(launch_env: dict[str, str], beta: str) -> None:
-    launch_env["SAO_TOKEN_BETA"] = beta
+def test_frozen_token_invalid_beta(launch_env: dict[str, str], beta: str) -> None:
+    launch_env.update(SAO_TOKEN_BETA=beta, SAO_VALUE_DIR="critic")
     with pytest.raises(subprocess.CalledProcessError) as error:
         render(launch_env, "sao-token")
     assert "SAO_TOKEN_BETA" in error.value.stderr

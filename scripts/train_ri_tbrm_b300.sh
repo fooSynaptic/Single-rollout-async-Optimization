@@ -16,7 +16,7 @@ if [[ "$action" == render ]]; then mode=${2:-train}; fi
 case "$mode" in
     train|fixed) marker=prepare_ri_tbrm_batch ;;
     sao) marker=; export SAO_CRITIC_K=2 ;;
-    sao-token) marker=sao_token_advantages; export SAO_CRITIC_K=1 ;;
+    sao-token) marker=prepare_sao_token_batch ;;
     *) echo 'usage: train_ri_tbrm_b300.sh [render] [train|fixed|sao|sao-token]' >&2; exit 2 ;;
 esac
 export MODEL_ROOT=${MODEL_ROOT:?set MODEL_ROOT to the directory containing Qwen3-4B-Instruct-2507}
@@ -44,14 +44,16 @@ if mode == 'sao-token':
     beta = float(os.getenv('SAO_TOKEN_BETA', '0.002'))
     if not math.isfinite(beta) or beta <= 0:
         raise SystemExit('SAO_TOKEN_BETA must be positive and finite')
-    d['experiment_name'] = 'token-' + d['experiment_name']
-    d['actor'].update(sao_token=True, kl_ctl=beta)
+    if not os.getenv('SAO_VALUE_DIR'):
+        raise SystemExit('Set SAO_VALUE_DIR to the frozen SAO checkpoint for sao-token')
+    path = Path(os.environ['SAO_VALUE_DIR']).resolve()
+    d['experiment_name'] = 'frozen-token-' + d['experiment_name']
+    d.pop('critic')
+    d['actor'].update(
+        sao_token=True, kl_ctl=beta,
+        ri_tbrm={'use_sao_value': True, 'value_checkpoint': str(path)},
+    )
     d['ref']['temperature'] = '${actor.temperature}'
-    if os.getenv('SAO_VALUE_DIR'):
-        path = Path(os.environ['SAO_VALUE_DIR']).resolve()
-        if (path / 'value_head.pt').exists():
-            path = Path(out).resolve() / 'critic-init'
-        d['critic']['path'] = str(path)
 elif name=='ri_tbrm':
     source=os.getenv('RI_TBRM_VALUE_SOURCE','sao')
     if source not in ('sao','prompt','mean'):
@@ -78,32 +80,19 @@ if [[ -n "$marker" ]] && ! grep -q "$marker" "$AREAL_ROOT/areal/trainer/ppo/acto
     exit 1
 fi
 "$PYTHON" - "$out/train.yaml" <<'PY'
-import json, os, sys
+import json, sys
 from pathlib import Path
 import torch
 import yaml
 assert torch.cuda.device_count()==2 and all('B300' in torch.cuda.get_device_name(i) for i in (0,1)), 'Allocate two visible B300 GPUs'
-run = yaml.safe_load(Path(sys.argv[1]).read_text())
-config = run['actor']
+config = yaml.safe_load(Path(sys.argv[1]).read_text())['actor']
 actor = Path(config['path'])
 a=json.loads((actor/'config.json').read_text())
 objective = config.get('ri_tbrm')
-pretrained = config.get('sao_token') and os.getenv('SAO_VALUE_DIR')
-if pretrained or (objective and objective['use_sao_value']):
-    checkpoint = Path(pretrained or objective['value_checkpoint']).resolve()
+if objective and objective['use_sao_value']:
+    checkpoint = Path(objective['value_checkpoint'])
     v=json.loads((checkpoint/'config.json').read_text())
     assert all(v.get(k)==a.get(k) for k in ('model_type','hidden_size','num_hidden_layers','vocab_size')), 'Use the trained critic from the matching Qwen3-4B SAO experiment'
-    if pretrained:
-        from transformers import AutoTokenizer
-        from sao.frozen_critic import FrozenSAOValue
-        value = FrozenSAOValue(checkpoint)
-        if value.head is None:
-            AutoTokenizer.from_pretrained(checkpoint, local_files_only=True)
-        else:
-            destination = Path(run['critic']['path'])
-            tokenizer = AutoTokenizer.from_pretrained(actor, local_files_only=True)
-            value.export_token_classifier(destination)
-            tokenizer.save_pretrained(destination)
 elif objective:
     from sao.tbrm import load_prompt_value_model
     checkpoint = Path(objective['value_checkpoint'])

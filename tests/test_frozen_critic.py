@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from sao.frozen_critic import FrozenSAOValue
+from sao.tbrm import prepare_sao_token_batch, sao_partition_loss, suffix_tbrm_loss
 
 transformers = pytest.importorskip("transformers", minversion="4.51")
 
@@ -55,31 +56,26 @@ def test_frozen_sao_matches_every_prefix_in_reward_units(tmp_path: Path, checkpo
                 torch.testing.assert_close(values[row, end - 1], expected[0, -1, 0])
 
 
-def test_export_token_classifier_preserves_values_and_source(tmp_path: Path, checkpoint) -> None:
+def test_frozen_sao_keeps_tbrm_partition_gradient(tmp_path: Path, checkpoint) -> None:
     critic = FrozenSAOValue(tmp_path)
-    ids = torch.tensor([[1, 2, 3, 0], [4, 5, 6, 7]])
-    mask = ids.ne(0)
-    values = critic(ids, mask)
-    original_config = critic.model.config.to_dict()
-    target = tmp_path / "hf"
-    critic.export_token_classifier(target)
-
-    assert not (target / "value_head.pt").exists()
-    model, info = transformers.AutoModelForTokenClassification.from_pretrained(
-        target, output_loading_info=True
+    ids = torch.tensor([[1, 2, 3, 4, 5]])
+    mask = torch.tensor([[False, True, True, True, False]])
+    x = torch.zeros_like(ids, dtype=torch.float32)
+    u = torch.tensor([[0., 0.5, -0.25, 1., 0.]], requires_grad=True)
+    data = dict(
+        input_ids=ids, attention_mask=ids.ne(0), loss_mask=mask,
+        prox_logp=torch.tensor([[0., -1., -2., -0.5, 0.]]), ref_logp=x - 1,
+        tbrm_u_prox=u, tbrm_u_ref=x, tbrm_reward=mask.float() * ids.eq(4),
     )
-    assert not info["missing_keys"] and not info["unexpected_keys"]
-    assert model.config.num_labels == 1
-    with torch.no_grad():
-        logits = model(input_ids=ids, attention_mask=mask).logits
-    torch.testing.assert_close(logits.squeeze(-1), values)
-    if critic.head is not None and critic.head.bias is None:
-        assert model.score.bias.item() == 0
-    assert critic.model.config.to_dict() == original_config
-    assert all(not parameter.requires_grad for parameter in critic.parameters())
-    torch.testing.assert_close(critic(ids, mask), values, rtol=0, atol=0)
-    with pytest.raises(FileExistsError):
-        critic.export_token_classifier(tmp_path)
+    before = critic(ids, ids.ne(0))
+    data.update(prepare_sao_token_batch(data, critic, mask, torch.ones(1), beta=0.2))
+    torch.testing.assert_close(data["tbrm_v_reward"], before * mask)
+    loss, _ = suffix_tbrm_loss(data["prox_logp"], u, data, beta=0.2)
+    expected, = torch.autograd.grad(loss, u)
+    sao_partition_loss(u, data).backward()
+    torch.testing.assert_close(u.grad, expected)
+    assert torch.count_nonzero(u.grad) == mask.sum()
+    assert all(p.grad is None and not p.requires_grad for p in critic.parameters())
 
 
 def test_rejects_critic_in_scaled_units(tmp_path: Path) -> None:

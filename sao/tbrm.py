@@ -520,6 +520,17 @@ def _first_response_indices_packed(
 
 
 @torch.no_grad()
+def _frozen_values(
+    value_model: nn.Module, input_ids: torch.Tensor, attention_mask: torch.Tensor
+) -> torch.Tensor:
+    value_model.to(input_ids.device)
+    return torch.cat([
+        value_model(ids, keep)
+        for ids, keep in zip(input_ids.split(4), attention_mask.split(4), strict=True)
+    ]).float()
+
+
+@torch.no_grad()
 def prepare_ri_tbrm_batch(
     data: dict[str, Any], value_model: nn.Module
 ) -> dict[str, Any]:
@@ -538,11 +549,7 @@ def prepare_ri_tbrm_batch(
 
     use_sao = isinstance(value_model, FrozenSAOValue)
     value_mask = attention if use_sao else attention & ~actions
-    value_model.to(data["input_ids"].device)
-    values = torch.cat([
-        value_model(ids, keep)
-        for ids, keep in zip(data["input_ids"].split(4), value_mask.split(4), strict=True)
-    ]).float()
+    values = _frozen_values(value_model, data["input_ids"], value_mask)
     data["loss_mask"] = mask.float()
     if "logprobs" in data:
         data["logprobs_raw"] = data["logprobs"].float()
@@ -573,8 +580,9 @@ def _suffix_sum(steps: torch.Tensor, lengths: torch.Tensor | None = None) -> tor
 
 
 @torch.no_grad()
-def sao_token_advantages(
+def prepare_sao_token_batch(
     data: Mapping[str, torch.Tensor],
+    value_model: nn.Module,
     loss_mask: torch.Tensor,
     reward_score: torch.Tensor,
     *,
@@ -587,10 +595,12 @@ def sao_token_advantages(
     correction = data["tbrm_u_prox"].float() - data["tbrm_u_ref"].float()
     targets = reward_score.float().reshape(-1, 1) - beta * (correction + _suffix_sum(ratio))
     targets = targets.masked_fill(~mask, 0)
-    advantages = (targets - data["values"].float()).masked_fill(~mask, 0)
+    values = _frozen_values(value_model, data["input_ids"], data["attention_mask"].bool())
+    values = values.masked_fill(~mask, 0)
+    advantages = targets - values
     return {
         "advantages": advantages,
-        "returns": targets,
+        "tbrm_v_reward": values,
         "sao_u_grad": -beta * advantages,
         "kl_rewards": -beta * ratio,
         "tot_rewards": targets,
@@ -952,12 +962,12 @@ __all__ = [
     "PromptValueModel",
     "load_prompt_value_model",
     "prepare_ri_tbrm_batch",
+    "prepare_sao_token_batch",
     "prompt_features",
     "ri_tbrm_components",
     "ri_tbrm_packed_loss",
     "ri_tbrm_valid_sequence_count",
     "sao_partition_loss",
-    "sao_token_advantages",
     "suffix_tbrm_loss",
     "tbrm_log_partition",
     "value_metrics",

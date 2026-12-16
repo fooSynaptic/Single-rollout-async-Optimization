@@ -1,5 +1,5 @@
 diff --git a/areal/api/cli_args.py b/areal/api/cli_args.py
-index 9a40762..b63d0ea 100644
+index 9a40762..2b6300a 100644
 --- a/areal/api/cli_args.py
 +++ b/areal/api/cli_args.py
 @@ -2,6 +2,7 @@
@@ -29,25 +29,25 @@ index 9a40762..b63d0ea 100644
      def should_compute_prox_logp(self) -> bool:
          """Determine if forward pass is needed for proximal log-probabilities.
 
-@@ -3336,17 +3342,28 @@ class PPOConfig(BaseExperimentConfig):
+@@ -3336,17 +3342,29 @@ class PPOConfig(BaseExperimentConfig):
 
      def __post_init__(self):
          """Validate the eval generation config and RI-TBRM topology."""
 -        if self.actor.ri_tbrm.enabled:
--            if self.critic is not None:
--                raise ValueError("RI-TBRM does not use a critic; set critic=null")
-+        if self.actor.ri_tbrm.enabled and self.critic is not None:
-+            raise ValueError("RI-TBRM does not use a critic; set critic=null")
 +        if self.actor.sao_token:
-+            if self.critic is None:
-+                raise ValueError("SAO token requires an online critic")
-+            if self.actor.ppo_n_minibatches != 1 or self.critic.ppo_n_minibatches != 1:
-+                raise ValueError("SAO token requires one actor and one critic minibatch")
++            value = self.actor.ri_tbrm
++            if value.enabled or not value.use_sao_value or not value.value_checkpoint:
++                raise ValueError("SAO token requires a frozen SAO checkpoint with ri_tbrm.enabled=false")
++            if self.actor.ppo_n_minibatches != 1:
++                raise ValueError("SAO token requires one actor minibatch")
 +            if not math.isfinite(self.actor.kl_ctl) or self.actor.kl_ctl <= 0:
 +                raise ValueError("SAO token requires positive finite actor.kl_ctl (beta)")
 +            if not self.actor.use_decoupled_loss or self.actor.prox_logp_method != PROX_LOGP_METHOD_RECOMPUTE:
 +                raise ValueError("SAO token requires decoupled PPO with recomputed log probabilities")
 +        if self.actor.needs_log_partition:
+             if self.critic is not None:
+-                raise ValueError("RI-TBRM does not use a critic; set critic=null")
++                raise ValueError("SAO token and RI-TBRM require critic=null")
              if self.ref is None:
 -                raise ValueError("RI-TBRM requires a fixed reference model (ref)")
 +                raise ValueError("Log partition correction requires a fixed reference model (ref)")
@@ -98,19 +98,39 @@ index 60c4454..f71dae9 100644
                      output,
                      temperature=self.config.temperature,
 diff --git a/areal/trainer/ppo/actor.py b/areal/trainer/ppo/actor.py
-index 4544a96..1c5c635 100644
+index 4544a96..7a37119 100644
 --- a/areal/trainer/ppo/actor.py
 +++ b/areal/trainer/ppo/actor.py
-@@ -44,6 +44,8 @@ from sao.tbrm import (
+@@ -42,8 +42,10 @@ from sao.tbrm import (
+     PromptValueModel,
+     load_prompt_value_model,
      prepare_ri_tbrm_batch,
++    prepare_sao_token_batch,
      ri_tbrm_packed_loss,
      ri_tbrm_valid_sequence_count,
 +    sao_partition_loss,
-+    sao_token_advantages,
      suffix_tbrm_loss,
  )
 
-@@ -252,6 +254,18 @@ class PPOActor:
+@@ -78,7 +80,7 @@ class PPOActor:
+         self.ri_tbrm_enabled = config.ri_tbrm.enabled
+         self.value_model: torch.nn.Module | None = None
+         self.value_metadata: dict[str, Any] = {}
+-        if self.ri_tbrm_enabled:
++        if config.needs_log_partition:
+             if config.ri_tbrm.use_sao_value:
+                 from sao.frozen_critic import FrozenSAOValue
+                 value_model = FrozenSAOValue(config.ri_tbrm.value_checkpoint)
+@@ -94,7 +96,7 @@ class PPOActor:
+             value_model.eval().requires_grad_(False)
+             self.value_model = value_model
+             logger.info(
+-                "RI-TBRM enabled: beta=%s frozen_value=%s metadata=%s",
++                "Frozen value loaded: beta=%s checkpoint=%s metadata=%s",
+                 self.kl_ctl,
+                 config.ri_tbrm.value_checkpoint,
+                 self.value_metadata,
+@@ -252,6 +254,20 @@ class PPOActor:
              if not self.config.use_decoupled_loss:
                  # prox logp not available, use inferenced logp
                  data["prox_logp"] = old_logp
@@ -118,7 +138,9 @@ index 4544a96..1c5c635 100644
 +            attention = data["attention_mask"].bool()
 +            loss_mask[:, :-1] *= attention[:, :-1] & attention[:, 1:]
 +            loss_mask[:, -1] = 0
-+            data.update(sao_token_advantages(data, loss_mask, reward_score, beta=self.kl_ctl))
++            data.update(prepare_sao_token_batch(
++                data, self.value_model, loss_mask, reward_score, beta=self.kl_ctl
++            ))
 +            data["loss_mask"] = loss_mask
 +            data["logprobs"] = old_logp * loss_mask
 +            if self.adv_norm is not None:
@@ -129,22 +151,22 @@ index 4544a96..1c5c635 100644
          ref_logp = data.get("ref_logp")
          if ref_logp is None:
              ref_logp = torch.zeros_like(old_logp)
-@@ -362,6 +376,14 @@ class PPOActor:
+@@ -362,6 +378,14 @@ class PPOActor:
              kl_rewards=data["kl_rewards"],
              final_reward=data["tot_rewards"],
          )
 +        if self.config.sao_token:
-+            values = data["values"].float()
++            values = data["tbrm_v_reward"]
 +            correction = data["tbrm_u_prox"].float() - data["tbrm_u_ref"].float()
 +            stats.update(
 +                value_reward=values + self.kl_ctl * correction,
-+                residual_reward=values - data["returns"],
++                residual_reward=values - data["tot_rewards"],
 +                u_grad=data["sao_u_grad"],
 +            )
          stats_tracker.stat(**stats, denominator="n_valid_tokens")
 
          prompt_lens = data["attention_mask"].sum(-1) - data["loss_mask"].sum(-1)
-@@ -602,6 +624,7 @@ def grpo_loss_fn(
+@@ -602,6 +626,7 @@ def grpo_loss_fn(
      vocab_max_logits: torch.Tensor | None = None,
      vocab_mean_logits: torch.Tensor | None = None,
      vocab_norm_logits: torch.Tensor | None = None,
@@ -152,7 +174,7 @@ index 4544a96..1c5c635 100644
  ):
      """Loss function for actor step, all inputs should be splitted into
      pipeline micro batches, returns loss and logging stats."""
-@@ -683,6 +706,11 @@ def grpo_loss_fn(
+@@ -683,6 +708,11 @@ def grpo_loss_fn(
              cu_seqlens=input_data.get("cu_seqlens"),
          )
 
@@ -165,7 +187,7 @@ index 4544a96..1c5c635 100644
      teacher_logp = input_data.get("teacher_logp")
      rkl_stat = None
 diff --git a/areal/trainer/rl_trainer.py b/areal/trainer/rl_trainer.py
-index a9293fb..4761f13 100644
+index a9293fb..9e0bcd1 100644
 --- a/areal/trainer/rl_trainer.py
 +++ b/areal/trainer/rl_trainer.py
 @@ -665,7 +665,7 @@ class PPOTrainer:
@@ -196,12 +218,3 @@ index a9293fb..4761f13 100644
                      self.actor.get_device_stats().log("recompute logp")
 
              with (
-@@ -769,7 +775,7 @@ class PPOTrainer:
-                     ),
-                 ):
-                     # SAO: faster critic updates (K>1). Default 1 preserves stock AReaL.
--                    critic_k = max(1, int(os.environ.get("SAO_CRITIC_K", "1")))
-+                    critic_k = 1 if config.actor.sao_token else max(1, int(os.environ.get("SAO_CRITIC_K", "1")))
-                     for _ in range(critic_k):
-                         self.critic.ppo_update(adv_batch)
-                     self.critic.step_lr_scheduler()

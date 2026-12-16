@@ -13,10 +13,15 @@ from areal.utils.functional import apply_rejection_sampling  # noqa: E402
 
 
 @pytest.mark.integration
-def test_sao_token_aligns_actions_and_keeps_raw_value_targets() -> None:
+def test_sao_token_aligns_actions_and_uses_frozen_value_predictions() -> None:
     from areal.trainer.ppo.actor import PPOActor
 
+    class Anchor(torch.nn.Module):
+        def forward(self, ids, attention):
+            return attention.float() * 0.25
+
     actor = SimpleNamespace(
+        value_model=Anchor(),
         config=SimpleNamespace(
             sao_token=True, overlong_reward_penalty=False, use_decoupled_loss=True
         ),
@@ -30,13 +35,15 @@ def test_sao_token_aligns_actions_and_keeps_raw_value_targets() -> None:
         attention_mask=torch.tensor([[1, 1, 1, 1, 1, 0]]),
         loss_mask=torch.tensor([[0, 0, 1, 0, 1, 1]]),
         logprobs=x - 7, prox_logp=torch.tensor([[-9., -2., -9., -4., -9., -9.]]),
-        ref_logp=x - 1, tbrm_u_prox=x + 1, tbrm_u_ref=x, values=x + 0.25,
+        ref_logp=x - 1, tbrm_u_prox=x + 1, tbrm_u_ref=x,
     )
     result = PPOActor._compute_advantages(actor, data)
     valid = result["loss_mask"].bool()
     assert valid.tolist() == [[False, True, False, True, False, False]]
     torch.testing.assert_close(result["advantages"][valid], torch.tensor([0.25, -0.25]))
-    torch.testing.assert_close(result["returns"][valid], torch.tensor([2.5, 2.]))
+    assert "returns" not in result and "values" not in result
+    torch.testing.assert_close(result["tbrm_v_reward"][valid], torch.tensor([0.25, 0.25]))
+    torch.testing.assert_close(result["tot_rewards"][valid], torch.tensor([2.5, 2.]))
     torch.testing.assert_close(result["sao_u_grad"][valid], torch.tensor([-1.125, -0.875]))
 
 

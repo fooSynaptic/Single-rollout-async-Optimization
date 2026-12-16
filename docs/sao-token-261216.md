@@ -16,6 +16,21 @@ bash scripts/train_ri_tbrm_b300.sh sao-token
 
 [启动脚本](../scripts/train_ri_tbrm_b300.sh) 中的 `sao-token` 和 `sao` 共用 [SAO 配置](../configs/phase2_hard_sao.yaml)。用 `bash scripts/train_ri_tbrm_b300.sh sao` 单独运行基线。两组对照都沿用异步单采样、按批标准化、DIS、PPO 裁剪和有效 token 平均。
 
+`sao-token` 支持两种冻结 value baseline（`SAO_TOKEN_BASELINE`）：
+
+```bash
+# 1) 默认：冻结的逐状态 V_SAO(s_t)
+export SAO_VALUE_DIR=/path/to/sao_checkpoint
+bash scripts/train_ri_tbrm_b300.sh sao-token
+
+# 2) 每个 prompt 用已存储的 reward_ref(x) = beta * v(x) 初始化
+export SAO_TOKEN_BASELINE=reward_ref
+export SAO_VALUE_DIR=/path/to/value_mean_reward_k8.pt
+bash scripts/train_ri_tbrm_b300.sh sao-token
+```
+
+`reward_ref` 表通过 `scripts/fit_ri_tbrm_value.py --init-mode mean_reward --k 8` 预先保存；运行时按 prompt token 序列查找，广播到该回答的每个有效动作位置。两种 baseline 共用同一个 SAO-token actor 损失和配分项梯度，只有冻结基线 $B_t$ 不同。完整 1000 步实验结果见 [实验记录](experiments/sao-token-261216.md)。
+
 | 模式 | 原始优势 | Actor 额外梯度 | 每批 Critic 更新次数 |
 | --- | --- | --- | --- |
 | `sao` | GAE | 无 | 2 |
@@ -25,7 +40,19 @@ bash scripts/train_ri_tbrm_b300.sh sao-token
 
 ## 每个状态的梯度
 
-设 $s_t$ 是生成动作 $a_t$ 之前的前缀，$R$ 是该回答的终局奖励，$M$ 是批内有效动作总数。用更新前的 Actor $\pi_0$ 和固定参考策略，在每条回答内只累计有效动作。冻结基线 $B_t=V_{\mathrm{SAO}}(s_t)=\beta v_{\mathrm{SAO}}(s_t)$ 直接取模型输出，单位与奖励相同。
+设 $s_t$ 是生成动作 $a_t$ 之前的前缀，$R$ 是该回答的终局奖励，$M$ 是批内有效动作总数。用更新前的 Actor $\pi_0$ 和固定参考策略，在每条回答内只累计有效动作。冻结基线可以是逐状态的
+
+$$
+B_t=V_{\mathrm{SAO}}(s_t)=\beta v_{\mathrm{SAO}}(s_t),
+$$
+
+也可以是按 prompt 存储并广播的
+
+$$
+B_t=\mathrm{reward\_ref}(x)=\beta v(x),\qquad v(x)=\operatorname{mean}(\mathrm{reward}/\beta).
+$$
+
+两种基线的单位都与奖励相同，且均不接收梯度。
 
 $$
 \begin{aligned}
@@ -52,4 +79,4 @@ $$
 
 在 `ppo_actor` 下，`value_reward` 是 $B_t+V_t(\theta_0)$，`residual_reward` 是 $-A_t$，正值表示加入后缀项后的预测高于终局奖励。`u_grad` 记录取平均前的 $-\beta A_t$。`update/actor_loss` 和 `update/pg_loss` 只统计 PPO 部分。
 
-[优势与配分项](../sao/tbrm.py) · [AReaL 更新路径](../patches/areal-sao-token.patch) · [逐状态梯度验证](../tests/test_sao_token.py) · [掩码与 DIS 验证](../tests/test_areal_integration.py)
+[优势与配分项](../sao/tbrm.py) · [AReaL 更新路径](../patches/areal-sao-token.patch) · [逐状态梯度验证](../tests/test_sao_token.py) · [掩码与 DIS 验证](../tests/test_areal_integration.py) · [1000 步实验结果](experiments/sao-token-261216.md)

@@ -56,7 +56,7 @@ if grep -q "Let transformers' mask factory" "$AREAL_ROOT/areal/engine/fsdp_engin
 else
   apply_patch "${PATCHES[1]}"
 fi
-if git -C "$AREAL_ROOT" apply --reverse --check --quiet "${PATCHES[2]}"; then
+if git -C "$AREAL_ROOT" apply --reverse --check "${PATCHES[2]}" >/dev/null 2>&1; then
   echo "SAO token patch already applied: ${PATCHES[2]}"
 elif grep -q "sao_token_advantages" "$AREAL_ROOT/areal/trainer/ppo/actor.py"; then
   echo "This AReaL checkout uses the online SAO critic. Set AREAL_ROOT to a fresh directory for frozen SAO." >&2

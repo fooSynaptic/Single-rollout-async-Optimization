@@ -22,7 +22,7 @@ def launch_env(tmp_path: Path) -> dict[str, str]:
         MODEL_ROOT=(tmp_path / "models").as_posix(),
         RI_TBRM_VALUE_CHECKPOINT=(tmp_path / "mean.pt").as_posix(),
     )
-    for key in ("RI_TBRM_VALUE_SOURCE", "SAO_VALUE_DIR", "SAO_TOKEN_BETA"):
+    for key in ("RI_TBRM_VALUE_SOURCE", "SAO_VALUE_DIR", "SAO_TOKEN_BETA", "SAO_TOKEN_BASELINE"):
         env.pop(key, None)
     return env
 
@@ -109,3 +109,35 @@ def test_frozen_token_invalid_beta(launch_env: dict[str, str], beta: str) -> Non
     with pytest.raises(subprocess.CalledProcessError) as error:
         render(launch_env, "sao-token")
     assert "SAO_TOKEN_BETA" in error.value.stderr
+
+
+def test_reward_ref_token_uses_stored_prompt_baseline(
+    tmp_path: Path, launch_env: dict[str, str]
+) -> None:
+    checkpoint = tmp_path / "value_mean_reward_k8.pt"
+    checkpoint.touch()
+    launch_env.update(
+        SAO_VALUE_DIR=checkpoint.as_posix(),
+        SAO_TOKEN_BASELINE="reward_ref",
+        SAO_TOKEN_BETA="0.002",
+    )
+    config = render(launch_env, "sao-token")
+    actor = config["actor"]
+    assert actor["sao_token"] is True
+    assert actor["kl_ctl"] == 0.002
+    assert actor["ri_tbrm"] == {
+        "use_sao_value": False,
+        "value_checkpoint": str(checkpoint),
+    }
+    assert actor["ppo_n_minibatches"] == 1
+    assert actor["use_decoupled_loss"] is True
+    assert config["experiment_name"] == "rewardref-token-sao-math-instruct4b"
+    assert "critic" not in config
+    assert config["ref"]["temperature"] == "${actor.temperature}"
+
+
+def test_reward_ref_token_invalid_baseline(launch_env: dict[str, str]) -> None:
+    launch_env.update(SAO_VALUE_DIR="value.pt", SAO_TOKEN_BASELINE="bad")
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        render(launch_env, "sao-token")
+    assert "SAO_TOKEN_BASELINE" in error.value.stderr

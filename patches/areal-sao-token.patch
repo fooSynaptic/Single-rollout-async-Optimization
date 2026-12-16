@@ -36,8 +36,8 @@ index 9a40762..2b6300a 100644
 -        if self.actor.ri_tbrm.enabled:
 +        if self.actor.sao_token:
 +            value = self.actor.ri_tbrm
-+            if value.enabled or not value.use_sao_value or not value.value_checkpoint:
-+                raise ValueError("SAO token requires a frozen SAO checkpoint with ri_tbrm.enabled=false")
++            if value.enabled or not value.value_checkpoint:
++                raise ValueError("SAO token requires a frozen value checkpoint with ri_tbrm.enabled=false")
 +            if self.actor.ppo_n_minibatches != 1:
 +                raise ValueError("SAO token requires one actor minibatch")
 +            if not math.isfinite(self.actor.kl_ctl) or self.actor.kl_ctl <= 0:

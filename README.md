@@ -10,7 +10,7 @@ Built on [AReaL](https://github.com/inclusionAI/AReaL). This repository packages
 - **SAO**: single-rollout (G=1) + critic (K=2) + **DIS** + skip-obs GAE — helpers in [`sao/`](sao/)
 - **RI-TBRM**: frozen offline prompt-value baseline + trajectory Bellman residual — [`sao/tbrm.py`](sao/tbrm.py), [`docs/ri-tbrm.md`](docs/ri-tbrm.md)
 - **[SAO suffix TBRM](docs/suffix-tbrm-261215.md)** uses a frozen reward-unit value for each action state. This is the default for the B300 launcher with an SAO checkpoint.
-- **[SAO with token advantages](docs/sao-token-261216.md)** uses frozen SAO values and suffix log-ratios. One PPO actor step also learns the per-state log-partition correction. Select `sao-token` in the B300 launcher.
+- **[SAO with token advantages](docs/sao-token-261216.md)** uses frozen suffix log-ratios and one PPO actor step that also learns the per-state log-partition correction. Two frozen baselines are supported: per-state `V_SAO(s_t)` (`SAO_TOKEN_BASELINE=sao`) and per-prompt stored `reward_ref(x)` (`SAO_TOKEN_BASELINE=reward_ref`). Select `sao-token` in the B300 launcher; 1000-step results are in [docs/experiments/sao-token-261216.md](docs/experiments/sao-token-261216.md).
 - **Baselines**: GRPO, GRPO+DIS (G=8 / G=1), running-mean — configs in [`configs/`](configs/)
 - **AReaL integration**: [`patches/areal-sao.patch`](patches/areal-sao.patch) (DIS metrics, running-mean norm, critic K, sharded reward)
 - **Packed-attention logprob fix**: [`patches/areal-ri-tbrm-fixes.patch`](patches/areal-ri-tbrm-fixes.patch) fixes the rollout-vs-train logprob mismatch (see [Q7](#q7-rollout-and-training-logprobs-differ-by-orders-of-magnitude))

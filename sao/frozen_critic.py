@@ -1,4 +1,5 @@
 """Read a trained SAO backbone and its reward-unit scalar head as a frozen anchor."""
+from copy import deepcopy
 from pathlib import Path
 
 import torch
@@ -26,6 +27,26 @@ class FrozenSAOValue(nn.Module):
         if info["missing_keys"] or info.get("mismatched_keys"):
             raise ValueError(f"Incomplete SAO critic checkpoint: {info}")
         self.eval().requires_grad_(False)
+
+    def export_token_classifier(self, directory: str | Path) -> None:
+        from transformers import AutoModelForTokenClassification
+
+        target = Path(directory)
+        if (target / "config.json").exists() or (target / "value_head.pt").exists():
+            raise FileExistsError(f"Checkpoint already exists in {target}")
+        config = deepcopy(self.model.config)
+        config.num_labels = 1
+        with torch.device("meta"):
+            classifier = AutoModelForTokenClassification.from_config(config)
+        if self.head is None:
+            classifier.load_state_dict(self.model.state_dict(), assign=True)
+        else:
+            classifier.base_model.load_state_dict(self.model.state_dict(), assign=True)
+            head = self.head.state_dict()
+            if self.head.bias is None:
+                head["bias"] = self.head.weight.new_zeros(1)
+            classifier.score.load_state_dict(head, assign=True)
+        classifier.save_pretrained(target)
 
     @torch.no_grad()
     def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:

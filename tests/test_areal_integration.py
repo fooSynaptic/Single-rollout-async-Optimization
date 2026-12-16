@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -8,6 +10,56 @@ areal = pytest.importorskip("areal")
 from areal.api.cli_args import NormConfig, RejectionSamplingConfig  # noqa: E402
 from areal.utils.data import Normalization  # noqa: E402
 from areal.utils.functional import apply_rejection_sampling  # noqa: E402
+
+
+@pytest.mark.integration
+def test_sao_token_aligns_actions_and_keeps_raw_value_targets() -> None:
+    from areal.trainer.ppo.actor import PPOActor
+
+    actor = SimpleNamespace(
+        config=SimpleNamespace(
+            sao_token=True, overlong_reward_penalty=False, use_decoupled_loss=True
+        ),
+        ri_tbrm_enabled=False, reward_bias=0.0, reward_scaling=1.0,
+        reward_clip=10.0, reward_norm=None, kl_ctl=0.5,
+        adv_norm=Normalization(NormConfig(mean_level="batch", std_level=None)),
+    )
+    x = torch.zeros(1, 6)
+    data = dict(
+        input_ids=x.long(), rewards=torch.ones(1),
+        attention_mask=torch.tensor([[1, 1, 1, 1, 1, 0]]),
+        loss_mask=torch.tensor([[0, 0, 1, 0, 1, 1]]),
+        logprobs=x - 7, prox_logp=torch.tensor([[-9., -2., -9., -4., -9., -9.]]),
+        ref_logp=x - 1, tbrm_u_prox=x + 1, tbrm_u_ref=x, values=x + 0.25,
+    )
+    result = PPOActor._compute_advantages(actor, data)
+    valid = result["loss_mask"].bool()
+    assert valid.tolist() == [[False, True, False, True, False, False]]
+    torch.testing.assert_close(result["advantages"][valid], torch.tensor([0.25, -0.25]))
+    torch.testing.assert_close(result["returns"][valid], torch.tensor([2.5, 2.]))
+    torch.testing.assert_close(result["sao_u_grad"][valid], torch.tensor([-1.125, -0.875]))
+
+
+@pytest.mark.integration
+def test_sao_token_dis_rejection_preserves_each_partition_gradient() -> None:
+    from areal.trainer.ppo.actor import grpo_loss_fn
+
+    logp = torch.tensor([-1., -2., -3.], requires_grad=True)
+    u = torch.tensor([2., 3., 4.], requires_grad=True)
+    data = dict(
+        loss_mask=torch.tensor([True, True, False]), logprobs=torch.tensor([-5., -2., 0.]),
+        prox_logp=logp.detach(), advantages=torch.tensor([1., -1., 0.]),
+        sao_u_grad=torch.tensor([-0.2, 0.3, 0.]), tbrm_u_ref=torch.zeros_like(u),
+        cu_seqlens=torch.tensor([0, 3], dtype=torch.int32),
+    )
+    loss = grpo_loss_fn(
+        logp, torch.zeros_like(logp), data, eps_clip=0.3, eps_clip_higher=5.0,
+        c_clip=None, rejection_sampling=RejectionSamplingConfig(lower=0.3, upper=5.0),
+        use_decoupled_loss=True, log_partition=u,
+    )
+    loss.backward()
+    torch.testing.assert_close(logp.grad, torch.tensor([0., 0.5, 0.]))
+    torch.testing.assert_close(u.grad, torch.tensor([-0.1, 0.15, 0.]))
 
 
 @pytest.mark.integration

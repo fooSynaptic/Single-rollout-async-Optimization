@@ -9,6 +9,7 @@ AREAL_ROOT="${AREAL_ROOT:-$ROOT/vendor/AReaL}"
 PATCHES=(
   "$ROOT/patches/areal-sao.patch"
   "$ROOT/patches/areal-ri-tbrm-fixes.patch"
+  "$ROOT/patches/areal-sao-token.patch"
 )
 INSTALL="${INSTALL:-0}"
 INFERENCE_BACKEND="${INFERENCE_BACKEND:-vllm}"
@@ -54,6 +55,11 @@ if grep -q "Let transformers' mask factory" "$AREAL_ROOT/areal/engine/fsdp_engin
   echo "packed-attention/logprob fix already applied: ${PATCHES[1]}"
 else
   apply_patch "${PATCHES[1]}"
+fi
+if git -C "$AREAL_ROOT" apply --reverse --check --quiet "${PATCHES[2]}"; then
+  echo "SAO token patch already applied: ${PATCHES[2]}"
+else
+  apply_patch "${PATCHES[2]}"
 fi
 
 if [[ "$INSTALL" == "1" ]]; then

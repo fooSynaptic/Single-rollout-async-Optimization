@@ -563,6 +563,15 @@ def prepare_ri_tbrm_batch(
     return data
 
 
+def _suffix_sum(steps: torch.Tensor, lengths: torch.Tensor | None = None) -> torch.Tensor:
+    if lengths is None:
+        return steps.flip(1).cumsum(1).flip(1)
+    return torch.cat([
+        trajectory.flip(0).cumsum(0).flip(0)
+        for trajectory in steps.split(lengths.tolist())
+    ])
+
+
 @torch.no_grad()
 def sao_token_advantages(
     data: Mapping[str, torch.Tensor],
@@ -574,16 +583,16 @@ def sao_token_advantages(
     mask = loss_mask.bool()
     if not mask.any(dim=1).all():
         raise ValueError("SAO token requires at least one action per trajectory")
-    ratio = data["prox_logp"].float() - data["ref_logp"].float()
+    ratio = (data["prox_logp"].float() - data["ref_logp"].float()).masked_fill(~mask, 0)
     correction = data["tbrm_u_prox"].float() - data["tbrm_u_ref"].float()
-    targets = reward_score.float().reshape(-1, 1) - beta * (correction + ratio)
+    targets = reward_score.float().reshape(-1, 1) - beta * (correction + _suffix_sum(ratio))
     targets = targets.masked_fill(~mask, 0)
     advantages = (targets - data["values"].float()).masked_fill(~mask, 0)
     return {
         "advantages": advantages,
         "returns": targets,
         "sao_u_grad": -beta * advantages,
-        "kl_rewards": -beta * ratio.masked_fill(~mask, 0),
+        "kl_rewards": -beta * ratio,
         "tot_rewards": targets,
     }
 
@@ -627,13 +636,7 @@ def suffix_tbrm_loss(
     ratio = logprobs.float() - input_data["ref_logp"].detach().float()
     rewards = input_data["tbrm_reward"].detach().float()
     steps = torch.stack((ratio, rewards), dim=-1).masked_fill(~mask.unsqueeze(-1), 0)
-    if mask.ndim == 2:
-        suffixes = steps.flip(1).cumsum(1).flip(1)
-    else:
-        suffixes = torch.cat([
-            trajectory.flip(0).cumsum(0).flip(0)
-            for trajectory in steps.split(lengths.tolist())
-        ])
+    suffixes = _suffix_sum(steps, lengths if mask.ndim == 1 else None)
     suffix_log_ratio, returns = suffixes.unbind(-1)
     anchor = input_data["tbrm_v_reward"].detach().float()
     correction: torch.Tensor | float = 0.0

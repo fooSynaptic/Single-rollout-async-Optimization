@@ -4,7 +4,7 @@ import torch
 from sao.tbrm import sao_partition_loss, sao_token_advantages
 
 
-def test_sao_token_separates_ppo_and_local_residual_gradients():
+def test_sao_token_uses_each_suffix_for_ppo_value_and_partition_gradients():
     generator = torch.Generator().manual_seed(15)
     beta = 0.17
     mask = torch.tensor([[0, 1, 1, 0, 1, 0], [1, 0, 0, 0, 0, 0]], dtype=torch.bool)
@@ -26,34 +26,35 @@ def test_sao_token_separates_ppo_and_local_residual_gradients():
     data.update(targets)
     terms = []
     for i, t in mask.nonzero().tolist():
-        ratio = logp[i, t] - ref_logp[i, t].detach()
+        future = mask[i, t:]
+        ratio = (logp[i, t:] - ref_logp[i, t:].detach())[future].sum()
         correction = partition[i, t] - ref_u[i, t].detach()
         target = rewards[i].detach() - beta * (correction + ratio)
         torch.testing.assert_close(data["returns"][i, t], target)
         terms.append((values[i, t] - target).square())
     joint = torch.stack(terms).mean() / 2
-    expected = torch.autograd.grad(joint, (logits, values, logp, partition), retain_graph=True)
-    torch.testing.assert_close(-beta * data["advantages"] / mask.sum(), expected[2])
-    torch.testing.assert_close(data["sao_u_grad"] / mask.sum(), expected[3])
+    expected_v, expected_u = torch.autograd.grad(joint, (values, partition), retain_graph=True)
+    torch.testing.assert_close(-data["advantages"] / mask.sum(), expected_v)
+    torch.testing.assert_close(data["sao_u_grad"] / mask.sum(), expected_u)
 
     ratio = (logp - data["prox_logp"].detach()).exp()
     policy_loss = -(ratio * data["advantages"])[mask].mean()
     packed = {key: x.flatten() for key, x in data.items()}
     actor_loss = policy_loss + sao_partition_loss(partition.flatten(), packed)
-    expected_logits = expected[0] + (1 - beta) * torch.autograd.grad(
-        policy_loss, logits, retain_graph=True
-    )[0]
+    expected_actor = (logp * expected_v + partition * expected_u).sum()
+    expected_logits, = torch.autograd.grad(expected_actor, logits, retain_graph=True)
     actor_loss.backward()
     torch.testing.assert_close(logits.grad, expected_logits)
     assert values.grad is None
     value_loss = (values - data["returns"])[mask].square().mean() / 2
     value_loss.backward()
-    torch.testing.assert_close(values.grad, expected[1])
+    torch.testing.assert_close(values.grad, expected_v)
+    assert torch.count_nonzero(values.grad) == mask.sum()
     torch.testing.assert_close(logits.grad, expected_logits)
     assert ref_logits.grad is None and rewards.grad is None
 
 
-def test_current_action_only_and_u_gradient_survives_advantage_normalization():
+def test_masked_suffix_and_u_gradient_survive_advantage_normalization():
     mask = torch.tensor([[1, 1, 0, 1, 0]], dtype=torch.bool)
     u = torch.ones(1, 5, requires_grad=True)
     data = dict(
@@ -62,12 +63,12 @@ def test_current_action_only_and_u_gradient_survives_advantage_normalization():
         loss_mask=mask,
     )
     data.update(sao_token_advantages(data, mask, torch.tensor([1.]), beta=0.5))
-    torch.testing.assert_close(data["returns"], torch.tensor([[1.5, 2., 0., 1., 0.]]))
-    torch.testing.assert_close(data["advantages"], torch.tensor([[1.5, 2., 0., 1., 0.]]))
+    torch.testing.assert_close(data["returns"], torch.tensor([[2.5, 2., 0., 1., 0.]]))
+    torch.testing.assert_close(data["advantages"], torch.tensor([[2.5, 2., 0., 1., 0.]]))
     torch.testing.assert_close(data["kl_rewards"], torch.tensor([[0.5, 1., 0., 0., 0.]]))
     data["advantages"].zero_()
     sao_partition_loss(u, data).backward()
-    torch.testing.assert_close(u.grad, torch.tensor([[-0.75, -1., 0., -0.5, 0.]]) / 3)
+    torch.testing.assert_close(u.grad, torch.tensor([[-1.25, -1., 0., -0.5, 0.]]) / 3)
 
 
 def test_equal_policies_preserve_value_units():

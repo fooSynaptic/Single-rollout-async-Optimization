@@ -13,30 +13,46 @@ export PYTHON=${PYTHON:-$AREAL_ROOT/.venv/bin/python}
 action=${1:-train}
 mode=$action
 if [[ "$action" == render ]]; then mode=${2:-train}; fi
-case "$mode" in train|fixed|sao) ;; *) echo 'usage: train_ri_tbrm_b300.sh [render] [train|fixed|sao]' >&2; exit 2;; esac
+case "$mode" in
+    train|fixed) marker=prepare_ri_tbrm_batch ;;
+    sao) marker=; export SAO_CRITIC_K=2 ;;
+    sao-token) marker=sao_token_advantages; export SAO_CRITIC_K=1 ;;
+    *) echo 'usage: train_ri_tbrm_b300.sh [render] [train|fixed|sao|sao-token]' >&2; exit 2 ;;
+esac
 export MODEL_ROOT=${MODEL_ROOT:?set MODEL_ROOT to the directory containing Qwen3-4B-Instruct-2507}
 export ADMIN_API_KEY=${ADMIN_API_KEY:-local-sao}
 export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0,1} NUM_GPUS=2
-if [[ "$mode" == sao ]]; then export SAO_CRITIC_K=2; fi
 export STOP_RAY_AFTER=1
 tag=${RUN_ID:-$(date +%Y%m%d_%H%M%S)}
 out="$SAO_WS/experiments/b300-comparison/$action-$tag"
 mkdir -p "$out"
 export LOG_DIR="$out/logs"
 "$PYTHON" - "$mode" "$out" "$tag" <<'PY'
-import os, sys
+import math, os, sys
 from pathlib import Path
 import yaml
 mode, out, tag = sys.argv[1:]
-name = 'sao' if mode == 'sao' else 'ri_tbrm'
-d = yaml.safe_load(Path(f'configs/phase2_hard_{name}.yaml').read_text())
+name = 'sao' if mode in ('sao', 'sao-token') else 'ri_tbrm'
+d = yaml.safe_load(Path(f'configs/phase2_hard_{name}.yaml').read_text(encoding='utf-8'))
 d['cluster'].update(n_nodes=1,n_gpus_per_node=2)
 d['actor']['backend']='fsdp:d1p1t1'
 d['rollout']['backend']='vllm:d1p1t1'
 d['trial_name']=f'b300-{mode}-{tag}'
 d['total_train_steps']=1000
 d['actor']['scheduling_spec'][0]['env_vars']={'NCCL_IB_DISABLE':'1'}
-if name=='ri_tbrm':
+if mode == 'sao-token':
+    beta = float(os.getenv('SAO_TOKEN_BETA', '0.002'))
+    if not math.isfinite(beta) or beta <= 0:
+        raise SystemExit('SAO_TOKEN_BETA must be positive and finite')
+    d['experiment_name'] = 'token-' + d['experiment_name']
+    d['actor'].update(sao_token=True, kl_ctl=beta)
+    d['ref']['temperature'] = '${actor.temperature}'
+    if os.getenv('SAO_VALUE_DIR'):
+        path = Path(os.environ['SAO_VALUE_DIR']).resolve()
+        if (path / 'value_head.pt').exists():
+            path = Path(out).resolve() / 'critic-init'
+        d['critic']['path'] = str(path)
+elif name=='ri_tbrm':
     source=os.getenv('RI_TBRM_VALUE_SOURCE','sao')
     if source not in ('sao','prompt','mean'):
         raise SystemExit("RI_TBRM_VALUE_SOURCE must be sao, prompt, or mean")
@@ -57,23 +73,37 @@ for k in ('MODEL_ROOT','SAO_WS','ADMIN_API_KEY'):
 Path(out,'train.yaml').write_text(cfg)
 PY
 if [[ "$action" == render ]]; then echo "$out/train.yaml"; exit 0; fi
-if [[ "$mode" != sao ]] && ! grep -q 'prepare_ri_tbrm_batch' "$AREAL_ROOT/areal/trainer/ppo/actor.py"; then
+if [[ -n "$marker" ]] && ! grep -q "$marker" "$AREAL_ROOT/areal/trainer/ppo/actor.py"; then
     echo 'Apply the AReaL patches with bash scripts/bootstrap_areal.sh' >&2
     exit 1
 fi
 "$PYTHON" - "$out/train.yaml" <<'PY'
-import json, sys
+import json, os, sys
 from pathlib import Path
 import torch
 import yaml
 assert torch.cuda.device_count()==2 and all('B300' in torch.cuda.get_device_name(i) for i in (0,1)), 'Allocate two visible B300 GPUs'
-config = yaml.safe_load(Path(sys.argv[1]).read_text())['actor']
+run = yaml.safe_load(Path(sys.argv[1]).read_text())
+config = run['actor']
 actor = Path(config['path'])
 a=json.loads((actor/'config.json').read_text())
 objective = config.get('ri_tbrm')
-if objective and objective['use_sao_value']:
-    v=json.loads((Path(objective['value_checkpoint'])/'config.json').read_text())
+pretrained = config.get('sao_token') and os.getenv('SAO_VALUE_DIR')
+if pretrained or (objective and objective['use_sao_value']):
+    checkpoint = Path(pretrained or objective['value_checkpoint']).resolve()
+    v=json.loads((checkpoint/'config.json').read_text())
     assert all(v.get(k)==a.get(k) for k in ('model_type','hidden_size','num_hidden_layers','vocab_size')), 'Use the trained critic from the matching Qwen3-4B SAO experiment'
+    if pretrained:
+        from transformers import AutoTokenizer
+        from sao.frozen_critic import FrozenSAOValue
+        value = FrozenSAOValue(checkpoint)
+        if value.head is None:
+            AutoTokenizer.from_pretrained(checkpoint, local_files_only=True)
+        else:
+            destination = Path(run['critic']['path'])
+            tokenizer = AutoTokenizer.from_pretrained(actor, local_files_only=True)
+            value.export_token_classifier(destination)
+            tokenizer.save_pretrained(destination)
 elif objective:
     from sao.tbrm import load_prompt_value_model
     checkpoint = Path(objective['value_checkpoint'])

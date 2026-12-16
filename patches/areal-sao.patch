@@ -660,30 +660,68 @@ index 4372ef0..6987ffc 100644
      try:
          ray.get(pg.ready(), timeout=timeout)
 diff --git a/areal/reward/__init__.py b/areal/reward/__init__.py
-index d6b8e42..68b6836 100644
+index d6b8e423..df828138 100644
 --- a/areal/reward/__init__.py
 +++ b/areal/reward/__init__.py
-@@ -1,6 +1,9 @@
+@@ -1,6 +1,11 @@
  # SPDX-License-Identifier: Apache-2.0
  
  import concurrent.futures
 +import os
++import signal
 +import sys
++import threading
 +from multiprocessing import get_context
  
  from math_verify.grader import verify as math_verify_verify
  from math_verify.parser import ExprExtractionConfig, LatexExtractionConfig, parse
-@@ -9,6 +12,66 @@ from areal.utils import logging
+@@ -9,33 +14,126 @@ from areal.utils import logging
  
  logger = logging.getLogger("RewardUtils")
  
-+# Process-pool used only for hard deadlines on Linux (avoids stuck threads).
++# Process-pool used only for hard deadlines on Linux when verify is not called
++# from a main thread (where signal-based timeouts are unavailable).
 +_VERIFY_POOL: concurrent.futures.ProcessPoolExecutor | None = None
++_VERIFY_POOL_LOCK = threading.Lock()
 +_VERIFY_TIMEOUT_COUNT = 0
++_DEFAULT_VERIFY_TIMEOUT = 30.0
++
++
++class _VerifyTimeout(BaseException):
++    """Hard per-call timeout; BaseException bypasses math_verify's except Exception."""
++
++
++def _verify_timeout_handler(signum, frame) -> None:  # noqa: ARG001
++    raise _VerifyTimeout("math-verify call exceeded hard timeout")
 +
 +
 +def get_verify_timeout_count() -> int:
 +    return _VERIFY_TIMEOUT_COUNT
++
++
++def _discard_verify_pool(pool: concurrent.futures.ProcessPoolExecutor) -> None:
++    """Drop a pool whose worker may be stuck on a timed-out verification.
++
++    ``future.cancel()`` cannot cancel an already-running task.  Reusing the
++    same single-worker pool makes every subsequent call queue behind the hung
++    task and time out as well, causing cascading timeout rates.  Kill and
++    replace the worker instead.
++    """
++    global _VERIFY_POOL
++    with _VERIFY_POOL_LOCK:
++        if _VERIFY_POOL is pool:
++            _VERIFY_POOL = None
++    processes = getattr(pool, "_processes", None) or {}
++    for proc in list(processes.values()):
++        try:
++            if proc.is_alive():
++                proc.kill()
++        except Exception:
++            pass
++    try:
++        pool.shutdown(wait=False, cancel_futures=True)
++    except Exception:
++        pass
 +
 +
 +def _verify_impl_standalone(
@@ -724,26 +762,27 @@ index d6b8e42..68b6836 100644
 +
 +def _get_verify_pool() -> concurrent.futures.ProcessPoolExecutor:
 +    global _VERIFY_POOL
-+    if _VERIFY_POOL is None:
-+        # Py3.11+: max_tasks_per_child is incompatible with fork; must use spawn/forkserver.
-+        # spawn also avoids nested-fork issues when already inside a shared FS ProcessPool worker.
-+        if sys.platform.startswith("linux"):
-+            ctx = get_context("spawn")
-+        else:
-+            ctx = get_context()
-+        kwargs: dict = {"max_workers": 1, "mp_context": ctx}
-+        if sys.version_info >= (3, 11):
-+            kwargs["max_tasks_per_child"] = 64
-+        _VERIFY_POOL = concurrent.futures.ProcessPoolExecutor(**kwargs)
-+    return _VERIFY_POOL
++    with _VERIFY_POOL_LOCK:
++        if _VERIFY_POOL is None:
++            # Py3.11+: max_tasks_per_child is incompatible with fork; must use spawn/forkserver.
++            # spawn also avoids nested-fork issues when already inside a shared FS ProcessPool worker.
++            if sys.platform.startswith("linux"):
++                ctx = get_context("spawn")
++            else:
++                ctx = get_context()
++            kwargs: dict = {"max_workers": 1, "mp_context": ctx}
++            if sys.version_info >= (3, 11):
++                kwargs["max_tasks_per_child"] = 64
++            _VERIFY_POOL = concurrent.futures.ProcessPoolExecutor(**kwargs)
++        return _VERIFY_POOL
 +
  
  class MathVerifyWorker:
      """Thin wrapper over math_verify with configurable extraction/precision.
-@@ -16,19 +79,11 @@ class MathVerifyWorker:
+ 
      Uses ``parse()`` + ``verify()`` directly instead of ``math_metric()``
-     so that signal-based timeouts can be disabled (``parsing_timeout=None``,
-     ``timeout_seconds=None``). This avoids ``signal.alarm()`` which only
+-    so that signal-based timeouts can be disabled (``parsing_timeout=None``,
+-    ``timeout_seconds=None``). This avoids ``signal.alarm()`` which only
 -    works in the main thread. A thread-safe timeout is enforced via
 -    ``concurrent.futures`` instead.
 -
@@ -757,15 +796,29 @@ index d6b8e42..68b6836 100644
 -
 -    Notes:
 -        Tune these knobs based on dataset format and model output style.
-+    works in the main thread.
++    so that math_verify's own signal timeouts are disabled
++    (``parsing_timeout=None``, ``timeout_seconds=None``) and replaced by one
++    hard per-call deadline.
 +
-+    On Linux, timeout uses a single-worker ProcessPool so hung verifies can be
-+    abandoned without permanently occupying a thread. Other platforms fall back
-+    to ThreadPoolExecutor (soft timeout).
++    Reward calls run in ProcessPool worker processes, so the common path is
++    the main thread. There we use a BaseException-based SIGALRM hard timeout:
++    it interrupts hung math_verify work in place, avoiding both stuck threads
++    and spawning a nested process pool (whose spawn/import startup can itself
++    exceed the timeout). Non-main-thread calls fall back to a single-worker
++    ProcessPool that is killed and replaced after a timeout; other platforms
++    use ThreadPoolExecutor (soft timeout).
      """
  
      def __init__(
-@@ -45,6 +100,7 @@ class MathVerifyWorker:
+         self,
+         try_extract_without_anchor=True,
+         precision: int = 6,
+-        timeout: float | None = 5.0,
++        timeout: float | None = _DEFAULT_VERIFY_TIMEOUT,
+     ):
+         self.gold_extraction_target = (
+             ExprExtractionConfig(try_extract_without_anchor=try_extract_without_anchor),
+@@ -45,6 +143,7 @@ class MathVerifyWorker:
              ExprExtractionConfig(try_extract_without_anchor=try_extract_without_anchor),
              LatexExtractionConfig(),
          )
@@ -773,14 +826,47 @@ index d6b8e42..68b6836 100644
          self.precision = precision
          self.timeout = timeout
  
-@@ -71,13 +127,47 @@ class MathVerifyWorker:
+@@ -70,14 +169,81 @@ class MathVerifyWorker:
+         )
          return 1.0 if result else 0.0
  
++    def _verify_with_signal_timeout(self, response: str, ground_truth: str) -> float:
++        """Interrupt slow math_verify work in the current main-thread worker.
++
++        Local and shared-FS reward calls run inside ProcessPool worker processes
++        whose main thread is free, so a BaseException SIGALRM hard timeout kills
++        hung parser/grader work in place without spawning a nested process pool
++        for every reward worker task.
++        """
++        global _VERIFY_TIMEOUT_COUNT
++        previous = signal.signal(signal.SIGALRM, _verify_timeout_handler)
++        try:
++            try:
++                signal.setitimer(signal.ITIMER_REAL, float(self.timeout))
++                return self._verify_impl(response, ground_truth)
++            finally:
++                signal.setitimer(signal.ITIMER_REAL, 0.0)
++        except _VerifyTimeout:
++            _VERIFY_TIMEOUT_COUNT += 1
++            logger.warning(
++                f"Timeout ({self.timeout}s) in MathVerifyWorker.verify for "
++                f"response={response!r} and ground_truth={ground_truth!r}",
++            )
++            return 0.0
++        finally:
++            signal.signal(signal.SIGALRM, previous)
++
      def verify(self, response: str, ground_truth: str) -> float:
 +        global _VERIFY_TIMEOUT_COUNT
          try:
              if self.timeout is None:
                  return self._verify_impl(response, ground_truth)
++
++            if (
++                hasattr(signal, "setitimer")
++                and threading.current_thread() is threading.main_thread()
++            ):
++                return self._verify_with_signal_timeout(response, ground_truth)
 +
 +            use_process = sys.platform.startswith("linux") and os.environ.get(
 +                "AREAL_MATH_VERIFY_SOFT_TIMEOUT", ""
@@ -799,6 +885,7 @@ index d6b8e42..68b6836 100644
 +                        return future.result(timeout=self.timeout)
 +                    except concurrent.futures.TimeoutError:
 +                        future.cancel()
++                        _discard_verify_pool(pool)
 +                        _VERIFY_TIMEOUT_COUNT += 1
 +                        logger.warning(
 +                            f"Timeout ({self.timeout}s) in MathVerifyWorker.verify for "
@@ -821,7 +908,26 @@ index d6b8e42..68b6836 100644
              logger.warning(
                  f"Timeout ({self.timeout}s) in MathVerifyWorker.verify for "
                  f"response={response!r} and ground_truth={ground_truth!r}",
-@@ -104,6 +194,7 @@ def get_math_verify_worker() -> MathVerifyWorker:
+@@ -97,13 +263,25 @@ _MATH_VERIFY_WORKER: MathVerifyWorker | None = None
+ def get_math_verify_worker() -> MathVerifyWorker:
+     global _MATH_VERIFY_WORKER
+     if _MATH_VERIFY_WORKER is None:
+-        _MATH_VERIFY_WORKER = MathVerifyWorker()
++        raw_timeout = os.environ.get("AREAL_MATH_VERIFY_TIMEOUT", "").strip()
++        timeout: float | None = _DEFAULT_VERIFY_TIMEOUT
++        if raw_timeout:
++            try:
++                parsed = float(raw_timeout)
++                if parsed > 0:
++                    timeout = parsed
++            except ValueError:
++                logger.warning(
++                    "Ignoring invalid AREAL_MATH_VERIFY_TIMEOUT=%r", raw_timeout
++                )
++        _MATH_VERIFY_WORKER = MathVerifyWorker(timeout=timeout)
+     return _MATH_VERIFY_WORKER
+ 
+ 
  __all__ = [
      "MathVerifyWorker",
      "get_math_verify_worker",

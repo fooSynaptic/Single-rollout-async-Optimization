@@ -1,0 +1,207 @@
+diff --git a/areal/api/cli_args.py b/areal/api/cli_args.py
+index 9a40762..b63d0ea 100644
+--- a/areal/api/cli_args.py
++++ b/areal/api/cli_args.py
+@@ -2,6 +2,7 @@
+
+ import argparse
+ import json
++import math
+ import os
+ import warnings
+ from dataclasses import MISSING as dataclass_missing
+@@ -1572,6 +1573,7 @@ class PPOActorConfig(TrainEngineConfig):
+         default_factory=RITBRMConfig,
+         metadata={"help": "Optional RI-TBRM loss and frozen offline value baseline."},
+     )
++    sao_token: bool = False
+     ppo_n_minibatches: int = field(
+         default=4, metadata={"help": "Number of minibatches for each PPO update"}
+     )
+@@ -1727,6 +1729,10 @@ class PPOActorConfig(TrainEngineConfig):
+         metadata={"help": "Maximum number of new tokens to generate"},
+     )
+
++    @property
++    def needs_log_partition(self) -> bool:
++        return self.ri_tbrm.enabled or self.sao_token
++
+     def should_compute_prox_logp(self) -> bool:
+         """Determine if forward pass is needed for proximal log-probabilities.
+
+@@ -3336,17 +3342,28 @@ class PPOConfig(BaseExperimentConfig):
+
+     def __post_init__(self):
+         """Validate the eval generation config and RI-TBRM topology."""
+-        if self.actor.ri_tbrm.enabled:
+-            if self.critic is not None:
+-                raise ValueError("RI-TBRM does not use a critic; set critic=null")
++        if self.actor.ri_tbrm.enabled and self.critic is not None:
++            raise ValueError("RI-TBRM does not use a critic; set critic=null")
++        if self.actor.sao_token:
++            if self.critic is None:
++                raise ValueError("SAO token requires an online critic")
++            if self.actor.ppo_n_minibatches != 1 or self.critic.ppo_n_minibatches != 1:
++                raise ValueError("SAO token requires one actor and one critic minibatch")
++            if not math.isfinite(self.actor.kl_ctl) or self.actor.kl_ctl <= 0:
++                raise ValueError("SAO token requires positive finite actor.kl_ctl (beta)")
++            if not self.actor.use_decoupled_loss or self.actor.prox_logp_method != PROX_LOGP_METHOD_RECOMPUTE:
++                raise ValueError("SAO token requires decoupled PPO with recomputed log probabilities")
++        if self.actor.needs_log_partition:
+             if self.ref is None:
+-                raise ValueError("RI-TBRM requires a fixed reference model (ref)")
++                raise ValueError("Log partition correction requires a fixed reference model (ref)")
++            if self.actor._version == "v2" or self.ref._version == "v2":
++                raise ValueError("Log partition correction requires v1 actor and ref controllers")
+             if self.ref.temperature != self.actor.temperature:
+-                raise ValueError("RI-TBRM requires ref.temperature == actor.temperature")
++                raise ValueError("Log partition correction requires ref.temperature == actor.temperature")
+             if "archon" in self.actor.backend.lower() or "archon" in self.ref.backend.lower():
+-                raise ValueError("RI-TBRM currently supports FSDP and Megatron backends")
++                raise ValueError("Log partition correction supports FSDP and Megatron backends")
+             if self.gconfig.n_samples != 1:
+-                raise ValueError("RI-TBRM currently requires gconfig.n_samples=1")
++                raise ValueError("Log partition correction requires gconfig.n_samples=1")
+         if self.eval_gconfig is None:
+             self.eval_gconfig = self.gconfig.new()
+         # Propagate the LoRA adapter name to the rollout engine so the OpenAI-proxy
+diff --git a/areal/engine/fsdp_engine.py b/areal/engine/fsdp_engine.py
+index 558c1cd..761810e 100644
+--- a/areal/engine/fsdp_engine.py
++++ b/areal/engine/fsdp_engine.py
+@@ -2114,9 +2114,9 @@ class FSDPEngine(TrainEngine):
+                     vocab_min_logits = vocab_min_logits[: -ctx.pad_length]
+                     vocab_max_logits = vocab_max_logits[: -ctx.pad_length]
+             extra_loss_kwargs = {}
+-            if getattr(self.config, "ri_tbrm", None) is not None and self.config.ri_tbrm.enabled:
++            if getattr(self.config, "needs_log_partition", False):
+                 if self.enable_tree_training:
+-                    raise NotImplementedError("RI-TBRM does not support tree training")
++                    raise NotImplementedError("Log partition correction does not support tree training")
+                 log_partition = gather_log_partition(
+                     logits,
+                     temperature=self.config.temperature,
+diff --git a/areal/engine/megatron_engine.py b/areal/engine/megatron_engine.py
+index 60c4454..f71dae9 100644
+--- a/areal/engine/megatron_engine.py
++++ b/areal/engine/megatron_engine.py
+@@ -2426,9 +2426,9 @@ class MegatronEngine(TrainEngine):
+                         k: v for k, v in inputs.items() if not k.startswith("_cp_")
+                     }
+             extra_loss_kwargs = {}
+-            if getattr(self.config, "ri_tbrm", None) is not None and self.config.ri_tbrm.enabled:
++            if getattr(self.config, "needs_log_partition", False):
+                 if self.enable_tree_training:
+-                    raise NotImplementedError("RI-TBRM does not support tree training")
++                    raise NotImplementedError("Log partition correction does not support tree training")
+                 log_partition = gather_log_partition(
+                     output,
+                     temperature=self.config.temperature,
+diff --git a/areal/trainer/ppo/actor.py b/areal/trainer/ppo/actor.py
+index 4544a96..1c5c635 100644
+--- a/areal/trainer/ppo/actor.py
++++ b/areal/trainer/ppo/actor.py
+@@ -44,6 +44,8 @@ from sao.tbrm import (
+     prepare_ri_tbrm_batch,
+     ri_tbrm_packed_loss,
+     ri_tbrm_valid_sequence_count,
++    sao_partition_loss,
++    sao_token_advantages,
+     suffix_tbrm_loss,
+ )
+
+@@ -252,6 +254,18 @@ class PPOActor:
+             if not self.config.use_decoupled_loss:
+                 # prox logp not available, use inferenced logp
+                 data["prox_logp"] = old_logp
++        if self.config.sao_token:
++            attention = data["attention_mask"].bool()
++            loss_mask[:, :-1] *= attention[:, :-1] & attention[:, 1:]
++            loss_mask[:, -1] = 0
++            data.update(sao_token_advantages(data, loss_mask, reward_score, beta=self.kl_ctl))
++            data["loss_mask"] = loss_mask
++            data["logprobs"] = old_logp * loss_mask
++            if self.adv_norm is not None:
++                data["advantages"] = self.adv_norm(
++                    data["advantages"], loss_mask, group_sizes=group_sizes
++                )
++            return data
+         ref_logp = data.get("ref_logp")
+         if ref_logp is None:
+             ref_logp = torch.zeros_like(old_logp)
+@@ -362,6 +376,14 @@ class PPOActor:
+             kl_rewards=data["kl_rewards"],
+             final_reward=data["tot_rewards"],
+         )
++        if self.config.sao_token:
++            values = data["values"].float()
++            correction = data["tbrm_u_prox"].float() - data["tbrm_u_ref"].float()
++            stats.update(
++                value_reward=values + self.kl_ctl * correction,
++                residual_reward=values - data["returns"],
++                u_grad=data["sao_u_grad"],
++            )
+         stats_tracker.stat(**stats, denominator="n_valid_tokens")
+
+         prompt_lens = data["attention_mask"].sum(-1) - data["loss_mask"].sum(-1)
+@@ -602,6 +624,7 @@ def grpo_loss_fn(
+     vocab_max_logits: torch.Tensor | None = None,
+     vocab_mean_logits: torch.Tensor | None = None,
+     vocab_norm_logits: torch.Tensor | None = None,
++    log_partition: torch.Tensor | None = None,
+ ):
+     """Loss function for actor step, all inputs should be splitted into
+     pipeline micro batches, returns loss and logging stats."""
+@@ -683,6 +706,11 @@ def grpo_loss_fn(
+             cu_seqlens=input_data.get("cu_seqlens"),
+         )
+
++    if "sao_u_grad" in input_data:
++        if log_partition is None:
++            raise RuntimeError("SAO token requires differentiable actor log partitions")
++        loss = loss + sao_partition_loss(log_partition, input_data)
++
+     # Joint Distillation KL Loss
+     teacher_logp = input_data.get("teacher_logp")
+     rkl_stat = None
+diff --git a/areal/trainer/rl_trainer.py b/areal/trainer/rl_trainer.py
+index a9293fb..4761f13 100644
+--- a/areal/trainer/rl_trainer.py
++++ b/areal/trainer/rl_trainer.py
+@@ -665,7 +665,7 @@ class PPOTrainer:
+                         args={"global_step": global_step},
+                     ),
+                 ):
+-                    if config.actor.ri_tbrm.enabled:
++                    if config.actor.needs_log_partition:
+                         ref_outputs = self.ref.compute_tbrm_logp(rollout_batch)
+                         for traj, (logp, log_partition) in zip(rollout_batch, ref_outputs):
+                             traj["ref_logp"] = logp
+@@ -710,9 +710,15 @@ class PPOTrainer:
+                         args={"global_step": global_step},
+                     ),
+                 ):
+-                    prox_logps = self.actor.compute_logp(rollout_batch)
+-                    for traj, logp in zip(rollout_batch, prox_logps):
+-                        traj["prox_logp"] = logp
++                    if config.actor.sao_token:
++                        prox_outputs = self.actor.compute_tbrm_logp(rollout_batch)
++                        for traj, (logp, partition) in zip(rollout_batch, prox_outputs, strict=True):
++                            traj["prox_logp"] = logp
++                            traj["tbrm_u_prox"] = partition
++                    else:
++                        prox_logps = self.actor.compute_logp(rollout_batch)
++                        for traj, logp in zip(rollout_batch, prox_logps):
++                            traj["prox_logp"] = logp
+                     self.actor.get_device_stats().log("recompute logp")
+
+             with (
+@@ -769,7 +775,7 @@ class PPOTrainer:
+                     ),
+                 ):
+                     # SAO: faster critic updates (K>1). Default 1 preserves stock AReaL.
+-                    critic_k = max(1, int(os.environ.get("SAO_CRITIC_K", "1")))
++                    critic_k = 1 if config.actor.sao_token else max(1, int(os.environ.get("SAO_CRITIC_K", "1")))
+                     for _ in range(critic_k):
+                         self.critic.ppo_update(adv_batch)
+                     self.critic.step_lr_scheduler()

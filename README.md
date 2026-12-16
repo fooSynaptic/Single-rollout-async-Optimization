@@ -10,6 +10,7 @@ Built on [AReaL](https://github.com/inclusionAI/AReaL). This repository packages
 - **SAO**: single-rollout (G=1) + critic (K=2) + **DIS** + skip-obs GAE — helpers in [`sao/`](sao/)
 - **RI-TBRM**: frozen offline prompt-value baseline + trajectory Bellman residual — [`sao/tbrm.py`](sao/tbrm.py), [`docs/ri-tbrm.md`](docs/ri-tbrm.md)
 - **[SAO suffix TBRM](docs/suffix-tbrm-261215.md)** uses a frozen reward-unit value for each action state. This is the default for the B300 launcher with an SAO checkpoint.
+- **[SAO with token advantages](docs/sao-token-261216.md)** uses suffix log-ratios, a per-state actor correction and one online critic update per batch. Select `sao-token` in the B300 launcher.
 - **Baselines**: GRPO, GRPO+DIS (G=8 / G=1), running-mean — configs in [`configs/`](configs/)
 - **AReaL integration**: [`patches/areal-sao.patch`](patches/areal-sao.patch) (DIS metrics, running-mean norm, critic K, sharded reward)
 - **Packed-attention logprob fix**: [`patches/areal-ri-tbrm-fixes.patch`](patches/areal-ri-tbrm-fixes.patch) fixes the rollout-vs-train logprob mismatch (see [Q7](#q7-rollout-and-training-logprobs-differ-by-orders-of-magnitude))
@@ -196,6 +197,7 @@ Diagnostics (reward / KL / response length / clip): ![SAO vs RI-TBRM training](d
 | [`configs/`](configs/) | experiment yaml (paths via env placeholders); RI-TBRM in [`phase2_hard_ri_tbrm.yaml`](configs/phase2_hard_ri_tbrm.yaml) |
 | [`patches/areal-sao.patch`](patches/areal-sao.patch) | base SAO/RI-TBRM integration for pinned AReaL |
 | [`patches/areal-ri-tbrm-fixes.patch`](patches/areal-ri-tbrm-fixes.patch) | packed-attention/logprob fix + RI-TBRM diagnostics |
+| [`patches/areal-sao-token.patch`](patches/areal-sao-token.patch) | SAO PPO with per-state suffix advantages and online value targets |
 | [`areal-hooks/`](areal-hooks/) | reference excerpts + DIS tests |
 | [`scripts/`](scripts/) | bootstrap / prepare / launch / monitor / reward ctl / RI-TBRM value fitting |
 | [`tests/`](tests/) | unit + config + metrics + RI-TBRM tests |

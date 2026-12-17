@@ -65,52 +65,82 @@ reward reference $0.387367$ (the mean reference reward from the k=8 table).
 |---|---:|---:|---:|---:|---:|
 | Frozen `V_SAO`, old reward worker | step 826 | **0.514683** | 0.50398–0.52538 | 0.625 | 5 / 60,000 |
 | Frozen `V_SAO`, timeout fix | step 913 | **0.503433** | 0.49273–0.51414 | 0.500 | 1 / 60,000 |
+| Prompt `reward_ref` baseline | step 990 | **0.550000** | 0.53924–0.56076 | 0.875 | 2 / 60,000 |
 
-The two 1000-step runs differ slightly in latest saved checkpoint (the saver
+The frozen `V_SAO` runs differ slightly in latest saved checkpoint (the saver
 interval was 7200 s; step 826 and step 913 were the latest HF actor saves) and
 in the reward-timeout implementation. Their final eval means overlap within
 noise, while the timeout-fixed run trained much faster per wall clock and had a
-much lower timeout rate.
+much lower timeout rate. The `reward_ref` run improves mean K=8 eval reward by
+**+0.0466** over the timeout-fixed frozen run and **+0.0353** over the original
+frozen run.
 
 Per-prompt mean reward distribution (7,500 prompts each, 8 samples):
 
-| Correct out of 8 | Prompt mean | Old run: prompts (%) | Timeout-fix run: prompts (%) |
-|---:|---:|---:|---:|
-| 0/8 | 0.000 | 2,984 (39.787%) | 3,082 (41.093%) |
-| 1/8 | 0.125 | 341 (4.547%) | 308 (4.107%) |
-| 2/8 | 0.250 | 172 (2.293%) | 192 (2.560%) |
-| 3/8 | 0.375 | 126 (1.680%) | 128 (1.707%) |
-| 4/8 | 0.500 | 105 (1.400%) | 105 (1.400%) |
-| 5/8 | 0.625 | 100 (1.333%) | 107 (1.427%) |
-| 6/8 | 0.750 | 128 (1.707%) | 120 (1.600%) |
-| 7/8 | 0.875 | 222 (2.960%) | 209 (2.787%) |
-| 8/8 | 1.000 | 3,322 (44.293%) | 3,249 (43.320%) |
+| Correct out of 8 | Prompt mean | Old `V_SAO`: prompts (%) | Timeout-fix `V_SAO`: prompts (%) | `reward_ref`: prompts (%) |
+|---:|---:|---:|---:|---:|
+| 0/8 | 0.000 | 2,984 (39.787%) | 3,082 (41.093%) | 2,860 (38.133%) |
+| 1/8 | 0.125 | 341 (4.547%) | 308 (4.107%) | 236 (3.147%) |
+| 2/8 | 0.250 | 172 (2.293%) | 192 (2.560%) | 166 (2.213%) |
+| 3/8 | 0.375 | 126 (1.680%) | 128 (1.707%) | 100 (1.333%) |
+| 4/8 | 0.500 | 105 (1.400%) | 105 (1.400%) | 77 (1.027%) |
+| 5/8 | 0.625 | 100 (1.333%) | 107 (1.427%) | 92 (1.227%) |
+| 6/8 | 0.750 | 128 (1.707%) | 120 (1.600%) | 99 (1.320%) |
+| 7/8 | 0.875 | 222 (2.960%) | 209 (2.787%) | 190 (2.533%) |
+| 8/8 | 1.000 | 3,322 (44.293%) | 3,249 (43.320%) | 3,680 (49.067%) |
 
 ## Training diagnostics
 
-| Metric | Old run (`V_SAO`, old worker) | Timeout-fix run (`V_SAO`) |
-|---|---:|---:|
-| Training elapsed (logger) | 18,338 s (5 h 6 m) | 16,060 s (4 h 28 m) |
-| `task_reward/avg` first 50 | 0.3874 | 0.3913 |
-| `task_reward/avg` last 50 | 0.4104 | 0.5097 |
-| Best sliding 50-step mean | 0.4747 (525–574) | 0.5285 (818–867) |
-| Response length first 50 | 423.3 | 427.1 |
-| Response length minimum | 364.1 (501–550) | 373.2 (601–700 100-step mean) |
-| Response length last 50 | 388.3 | 384.5 |
-| 5 s / 30 s `MathVerify` timeouts | 15,056 / 160,000 = **9.41%** | 20 / 160,000 = **0.0125%** |
-| 60 s RewardAPI timeouts | 0 | 0 |
-| DIS mask ratio mean | — | 0.0189% |
+| Metric | Old run (`V_SAO`, old worker) | Timeout-fix run (`V_SAO`) | `reward_ref` run |
+|---|---:|---:|---:|
+| Training elapsed (logger) | 18,338 s (5 h 6 m) | 16,060 s (4 h 28 m) | 14,827 s (4 h 7 m)† |
+| `task_reward/avg` first 50 | 0.3874 | 0.3913 | 0.4029 |
+| `task_reward/avg` last 50 | 0.4104 | 0.5097 | 0.5531 |
+| Best sliding 50-step mean | 0.4747 (525–574) | 0.5285 (818–867) | 0.5570 (895–944) |
+| Response length first 50 | 423.3 | 427.1 | 421.8 |
+| Response length minimum | 364.1 (501–550) | 373.2 (601–700 mean) | 363.8 (609–658 sliding 50) |
+| Response length last 50 | 388.3 | 384.5 | 364.9 |
+| 5 s / 30 s `MathVerify` timeouts | 15,056 / 160,000 = **9.41%** | 20 / 160,000 = **0.0125%** | 10 / 160,000 = **0.0063%** |
+| 60 s RewardAPI timeouts | 0 | 0 | 0 |
+| DIS mask ratio mean | — | 0.0189% | 0.0015% |
+
+† The `reward_ref` logger elapsed includes a ~15.5 min pause at step 990 to
+wait for the 7200 s saver tick and write the near-final HF checkpoint; the
+launch-to-cleanup wall time was 15,011 s (4 h 10 m 11 s), 12:36:32–16:46:43 UTC.
+Without that pause the active training time was about 4 h.
 
 The old run's 5 s timeout was scored as reward 0 and cascaded under the nested
-`ProcessPool`; the timeout-fixed run uses the 30 s signal-based hard timeout.
-The large late-training raw reward difference (`0.410 → 0.510` last-50) is
-consistent with removing the high late timeout rate, while final K=8 eval
-reward remains comparable at ~0.50–0.51.
+`ProcessPool`; the second frozen run and the `reward_ref` run use the 30 s
+signal-based hard timeout. The `reward_ref` run had only 10/160,000 training
+timeouts and 2/60,000 eval timeouts (reward errors 0).
 
-## `reward_ref` initialization run
+## `reward_ref` initialization run (completed)
 
-A fresh 1,000-step `sao-token` run with the per-prompt `reward_ref` baseline
-was launched on 2026-12-16 with the same model, data, batch size (160), and
-$\beta=0.002$, using the stored `value_mean_reward_k8.pt` table and the timeout
-fix. Final training/evaluation results are pending and will be appended to this
-document when the run completes.
+Fresh 1,000-step `sao-token` run with the per-prompt `reward_ref` baseline
+(step 990 checkpoint, the latest HF save) on the same model, data, batch size
+(160), $\beta=0.002$, and timeout fix.
+
+- Final K=8 eval: **mean reward 0.550000** (95% CI 0.53924–0.56076), median
+  prompt mean **0.875**, per-prompt mean std 0.4755.
+- Eval subsets: train (6,000 prompts) 0.54625; valid (1,500 prompts) 0.56500.
+- Training 100-step windows (`task_reward/avg`): 1–100 0.4115, 101–200 0.4699,
+  201–300 0.4846, 301–400 0.5083, 401–500 0.5233, 501–600 0.5264, 601–700
+  0.5387, 701–800 0.5265, 801–900 0.5436, 901–1000 **0.5534**.
+- Response length dropped from 421.8 tokens (first 50) to 363.8 minimum
+  (609–658 sliding 50) and ended at 364.9 tokens (last 50).
+- Eval timeout: 2/60,000 (one on each GPU), reward errors 0; GPU0/1 elapsed
+  399.0 s / 413.1 s (about 7 min wall).
+
+## Runtime comparison: `reward_ref` vs standard SAO baseline
+
+| Task | Training start (UTC) | Training end (UTC) | AReaL training elapsed | Eval wall time | Final K=8 reward |
+|---|---|---|---:|---:|---:|
+| `sao-token` + `reward_ref` baseline | 2026-12-16 12:36:32 | 2026-12-16 16:46:22 | 14,827.01 s (4 h 7 m 7 s)† | ~7 min | **0.550000** |
+| Standard hard-SAO baseline (G=1, critic K=2, DIS) | 2026-12-17 09:51:43 | running | pending | pending | pending |
+
+The standard SAO comparison task uses the same model, `gsm8k_hard` 7,500
+prompts, batch 160, 1,000 steps, DIS `[0.3, 5.0]`, `flex_attention`, XCCL weight
+updates, and the fixed reward worker; its config follows
+`configs/phase2_hard_sao.yaml` (actor `kl_ctl=0.0`, critic K=2) and saves
+checkpoints at steps 500 and 1,000. Its runtime and final evaluation will be
+recorded here once complete.

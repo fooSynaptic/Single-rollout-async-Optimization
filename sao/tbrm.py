@@ -747,15 +747,25 @@ def sao_policy_ratio_clip_loss(
     loss_mask: torch.Tensor,
     *,
     eps: float = 0.2,
+    max_log_violation: float = 1.0,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """Trust-region hinge penalty keeping pi_theta / pi_old inside [1-eps, 1+eps].
+    """Per-token clipped trust-region penalty for pi_theta / pi_old.
 
     Used only during value-only updates whose gradients pass through the shared
     actor parameters. ``prox_logp`` is the batch-start (old) policy logprob and
     is treated as a constant.
+
+    The band is ``ratio in [1-eps, 1+eps]``. Violations are measured in log-ratio
+    space. Each token's squared violation is clipped by a C1 Huber cap
+    ``max_log_violation``: for violation ``v <= cap`` the penalty is ``v^2``;
+    for ``v > cap`` it is ``cap * (2v - cap)`` so the per-token gradient
+    magnitude saturates at ``2 * cap`` and outlier tokens cannot dominate the
+    batch update.
     """
     if not math.isfinite(float(eps)) or not (0.0 < float(eps) < 1.0):
         raise ValueError("ratio clip eps must be in (0, 1)")
+    if not math.isfinite(float(max_log_violation)) or float(max_log_violation) <= 0:
+        raise ValueError("max_log_violation must be positive and finite")
     mask = loss_mask.bool()
     if logprobs.shape != mask.shape or prox_logp.shape != mask.shape:
         raise ValueError("logprobs, prox_logp and loss_mask must be aligned")
@@ -763,16 +773,27 @@ def sao_policy_ratio_clip_loss(
     ratio = torch.exp(log_ratio)
     lower = 1.0 - float(eps)
     upper = 1.0 + float(eps)
-    over = (ratio - upper).clamp_min(0.0)
-    under = (lower - ratio).clamp_min(0.0)
+    lower_log = math.log(lower)
+    upper_log = math.log(upper)
+    over = (log_ratio - upper_log).clamp_min(0.0)
+    under = (lower_log - log_ratio).clamp_min(0.0)
+    cap = float(max_log_violation)
+
+    def _per_token_huber(v: torch.Tensor) -> torch.Tensor:
+        return torch.where(v <= cap, v.square(), cap * (2.0 * v - cap))
+
     denom = mask.sum().clamp_min(1)
-    penalty_tokens = (over.square() + under.square()).masked_fill(~mask, 0)
+    penalty_tokens = (_per_token_huber(over) + _per_token_huber(under)).masked_fill(
+        ~mask, 0
+    )
     penalty = penalty_tokens.sum() / denom
     with torch.no_grad():
         outside = ((ratio > upper) | (ratio < lower)) & mask
+        cap_mask = ((over > cap) | (under > cap)) & mask
         stats = {
             "ratio": ratio.detach(),
             "clip_mask": outside,
+            "cap_mask": cap_mask,
             "penalty": penalty.detach(),
             "penalty_tokens": penalty_tokens.detach(),
         }

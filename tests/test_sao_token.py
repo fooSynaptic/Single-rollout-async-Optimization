@@ -1,3 +1,5 @@
+import math
+
 import pytest
 import torch
 
@@ -212,27 +214,44 @@ def test_clipped_value_loss_matches_ppo_critic_clipping_and_gradient():
 def test_value_only_policy_ratio_clip_penalty_and_gradient():
     mask = torch.tensor([[1, 1, 1, 0]], dtype=torch.bool)
     prox = torch.full((1, 4), -2.0)
-    # ratios: exp(0)=1 inside, exp(log1.4) outside high, exp(log0.7) outside low, masked.
+    # log ratios: 0 (ratio 1 inside), log 1.4 (outside high), log 0.7 (outside low), masked.
     current = torch.tensor(
         [[-2.0, -2.0 + 0.3364722366, -2.0 - 0.3566749439, 0.0]],
         requires_grad=True,
     )
     penalty, stats = sao_policy_ratio_clip_loss(current, prox, mask, eps=0.2)
-    expected = ((1.4 - 1.2) ** 2 + (0.8 - 0.7) ** 2) / 3
+    upper_log = math.log(1.2)
+    lower_log = math.log(0.8)
+    over = 0.3364722366 - upper_log
+    under = lower_log - (-0.3566749439)
+    expected = (over**2 + under**2) / 3
     torch.testing.assert_close(penalty, torch.tensor(expected))
     assert stats["clip_mask"].tolist() == [[False, True, True, False]]
+    assert stats["cap_mask"].tolist() == [[False, False, False, False]]
     penalty.backward()
     grad = current.grad
-    # ratio 1 inside band has zero gradient; masked token has zero gradient.
     torch.testing.assert_close(grad[0, 0], torch.tensor(0.0))
     torch.testing.assert_close(grad[0, 3], torch.tensor(0.0))
-    # d[(r-1.2)^2]/d logp = 2*(r-1.2)*r / 3
-    torch.testing.assert_close(
-        grad[0, 1], torch.tensor(2 * (1.4 - 1.2) * 1.4 / 3), rtol=1e-5, atol=1e-6
-    )
-    # d[(0.8-r)^2]/d logp = 2*(r-0.8)*r / 3
-    torch.testing.assert_close(
-        grad[0, 2], torch.tensor(2 * (0.7 - 0.8) * 0.7 / 3), rtol=1e-5, atol=1e-6
-    )
+    torch.testing.assert_close(grad[0, 1], torch.tensor(2 * over / 3), rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(grad[0, 2], torch.tensor(-2 * under / 3), rtol=1e-5, atol=1e-6)
     with pytest.raises(ValueError, match="eps"):
         sao_policy_ratio_clip_loss(current, prox, mask, eps=1.0)
+    with pytest.raises(ValueError, match="max_log_violation"):
+        sao_policy_ratio_clip_loss(current, prox, mask, eps=0.2, max_log_violation=0.0)
+
+
+def test_value_only_policy_ratio_clip_huber_caps_per_token_gradient():
+    mask = torch.ones(1, 2, dtype=torch.bool)
+    prox = torch.zeros(1, 2)
+    current = torch.tensor([[5.0, 0.0]], requires_grad=True)
+    penalty, stats = sao_policy_ratio_clip_loss(
+        current, prox, mask, eps=0.2, max_log_violation=1.0
+    )
+    over = 5.0 - math.log(1.2)
+    expected_single = 1.0 * (2.0 * over - 1.0)  # Huber tail
+    torch.testing.assert_close(penalty, torch.tensor(expected_single / 2))
+    assert stats["clip_mask"].tolist() == [[True, False]]
+    assert stats["cap_mask"].tolist() == [[True, False]]
+    penalty.backward()
+    # Bounded per-token gradient: 2*cap / 2 = 1 for the outlier; zero inside band.
+    torch.testing.assert_close(current.grad, torch.tensor([[1.0, 0.0]]))

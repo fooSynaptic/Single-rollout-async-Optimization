@@ -1,0 +1,33 @@
+--- a/areal/engine/fsdp_engine.py
++++ b/areal/engine/fsdp_engine.py
+@@ -1896,18 +1896,18 @@
+             ]
+             mb["use_cache"] = False
+             padded_mb["use_cache"] = False
+-            if (
+-                is_qwen3_moe_model(self.model_config.model_type)
+-                or is_qwen3_vl_model(self.model_config.model_type)
+-                or is_qwen3_5_model(self.model_config.model_type)
+-            ):
+-                mb["attention_mask"] = None
+-                padded_mb["attention_mask"] = None
+-            else:
+-                mb["attention_mask"] = dict(full_attention=None, sliding_attention=None)
+-                padded_mb["attention_mask"] = dict(
+-                    full_attention=None, sliding_attention=None
+-                )
++            # Let transformers' mask factory build the packed causal mask from
++            # position_ids.  Passing a layer-type dict such as
++            # {"full_attention": None, "sliding_attention": None} makes
++            # Qwen3Model skip create_causal_mask entirely, so sdpa/eager/flex
++            # backends apply one causal mask across the whole packed
++            # microbatch and sequences attend to each other.  That silently
++            # corrupts training logprobs for every sequence after the first in
++            # a pack.  attention_mask=None enables the packed auto-detection
++            # in transformers>=5 (and is a no-op for FA2, which uses
++            # cu_seqlens via kwargs).
++            mb["attention_mask"] = None
++            padded_mb["attention_mask"] = None
+             _prepare_multimodal_forward_inputs(mb, padded_mb)
+         _drop_multimodal_payloads(mb_list.data)
+         return mb_list

@@ -50,3 +50,36 @@ def test_running_mean_identity() -> None:
         "std_level": None,
         "running_window": 128,
     }
+
+
+def test_ri_tbrm_identity() -> None:
+    config = load("phase2_hard_ri_tbrm.yaml")
+    assert config["gconfig"]["n_samples"] == 1
+    assert "critic" not in config
+    assert config["actor"]["ri_tbrm"]["enabled"] is True
+    assert config["actor"]["ri_tbrm"]["value_checkpoint"].endswith("value.pt")
+    assert config["actor"]["kl_ctl"] > 0
+    assert config["actor"]["rejection_sampling"] is None
+    assert config["actor"]["adv_norm"] is None
+    assert config["actor"]["reward_norm"] is None
+    assert config["ref"]["temperature"] == "${actor.temperature}"
+
+
+def test_ri_tbrm_beta0p002_newloss_batch320_identity() -> None:
+    # Configuration of the run that reached 0.4963 on the full eval.
+    config = load("phase2_hard_ri_tbrm_beta0p002_newloss_batch320.yaml")
+    assert config["total_train_steps"] == 500
+    assert config["train_dataset"]["batch_size"] == 320
+    assert abs(config["actor"]["kl_ctl"] - 0.002) < 1e-12
+    assert config["actor"]["attn_impl"] == "flex_attention"
+    assert config["ref"]["attn_impl"] == "flex_attention"
+    assert config["actor"]["rejection_sampling"] is None
+    assert config["actor"]["adv_norm"] is None
+    assert config["actor"]["reward_norm"] is None
+    assert config["actor"]["ri_tbrm"]["enabled"] is True
+    assert config["actor"]["ri_tbrm"]["use_sao_value"] is False
+    assert config["actor"]["ri_tbrm"]["dis_enabled"] is False
+    assert config["actor"]["ri_tbrm"]["value_checkpoint"].endswith(
+        "value_mean_reward_k8.pt"
+    )
+    assert config["actor"]["path"].startswith("${MODEL_ROOT}")

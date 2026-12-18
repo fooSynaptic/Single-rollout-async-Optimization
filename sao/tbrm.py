@@ -741,6 +741,44 @@ def sao_clipped_value_loss(
     return loss, stats
 
 
+def sao_policy_ratio_clip_loss(
+    logprobs: torch.Tensor,
+    prox_logp: torch.Tensor,
+    loss_mask: torch.Tensor,
+    *,
+    eps: float = 0.2,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Trust-region hinge penalty keeping pi_theta / pi_old inside [1-eps, 1+eps].
+
+    Used only during value-only updates whose gradients pass through the shared
+    actor parameters. ``prox_logp`` is the batch-start (old) policy logprob and
+    is treated as a constant.
+    """
+    if not math.isfinite(float(eps)) or not (0.0 < float(eps) < 1.0):
+        raise ValueError("ratio clip eps must be in (0, 1)")
+    mask = loss_mask.bool()
+    if logprobs.shape != mask.shape or prox_logp.shape != mask.shape:
+        raise ValueError("logprobs, prox_logp and loss_mask must be aligned")
+    log_ratio = (logprobs.float() - prox_logp.detach().float()).clamp(-20.0, 20.0)
+    ratio = torch.exp(log_ratio)
+    lower = 1.0 - float(eps)
+    upper = 1.0 + float(eps)
+    over = (ratio - upper).clamp_min(0.0)
+    under = (lower - ratio).clamp_min(0.0)
+    denom = mask.sum().clamp_min(1)
+    penalty_tokens = (over.square() + under.square()).masked_fill(~mask, 0)
+    penalty = penalty_tokens.sum() / denom
+    with torch.no_grad():
+        outside = ((ratio > upper) | (ratio < lower)) & mask
+        stats = {
+            "ratio": ratio.detach(),
+            "clip_mask": outside,
+            "penalty": penalty.detach(),
+            "penalty_tokens": penalty_tokens.detach(),
+        }
+    return penalty, stats
+
+
 def sao_partition_loss(
     log_partition: torch.Tensor,
     input_data: Mapping[str, torch.Tensor],
@@ -1104,6 +1142,7 @@ __all__ = [
     "ri_tbrm_valid_sequence_count",
     "sao_clipped_value_loss",
     "sao_partition_loss",
+    "sao_policy_ratio_clip_loss",
     "suffix_tbrm_loss",
     "tbrm_log_partition",
     "value_metrics",

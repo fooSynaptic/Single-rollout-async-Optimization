@@ -7,6 +7,7 @@ from sao.tbrm import (
     prepare_sao_token_clipped_value_batch,
     sao_clipped_value_loss,
     sao_partition_loss,
+    sao_policy_ratio_clip_loss,
 )
 
 
@@ -206,3 +207,32 @@ def test_clipped_value_loss_matches_ppo_critic_clipping_and_gradient():
     with pytest.raises(ValueError, match="sao_v_old"):
         sao_clipped_value_loss(u, {"loss_mask": mask, "tbrm_v_reward": torch.zeros(1, 2),
                                    "tbrm_u_ref": torch.zeros(1, 2)}, beta=1.0)
+
+
+def test_value_only_policy_ratio_clip_penalty_and_gradient():
+    mask = torch.tensor([[1, 1, 1, 0]], dtype=torch.bool)
+    prox = torch.full((1, 4), -2.0)
+    # ratios: exp(0)=1 inside, exp(log1.4) outside high, exp(log0.7) outside low, masked.
+    current = torch.tensor(
+        [[-2.0, -2.0 + 0.3364722366, -2.0 - 0.3566749439, 0.0]],
+        requires_grad=True,
+    )
+    penalty, stats = sao_policy_ratio_clip_loss(current, prox, mask, eps=0.2)
+    expected = ((1.4 - 1.2) ** 2 + (0.8 - 0.7) ** 2) / 3
+    torch.testing.assert_close(penalty, torch.tensor(expected))
+    assert stats["clip_mask"].tolist() == [[False, True, True, False]]
+    penalty.backward()
+    grad = current.grad
+    # ratio 1 inside band has zero gradient; masked token has zero gradient.
+    torch.testing.assert_close(grad[0, 0], torch.tensor(0.0))
+    torch.testing.assert_close(grad[0, 3], torch.tensor(0.0))
+    # d[(r-1.2)^2]/d logp = 2*(r-1.2)*r / 3
+    torch.testing.assert_close(
+        grad[0, 1], torch.tensor(2 * (1.4 - 1.2) * 1.4 / 3), rtol=1e-5, atol=1e-6
+    )
+    # d[(0.8-r)^2]/d logp = 2*(r-0.8)*r / 3
+    torch.testing.assert_close(
+        grad[0, 2], torch.tensor(2 * (0.7 - 0.8) * 0.7 / 3), rtol=1e-5, atol=1e-6
+    )
+    with pytest.raises(ValueError, match="eps"):
+        sao_policy_ratio_clip_loss(current, prox, mask, eps=1.0)

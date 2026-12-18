@@ -1,0 +1,467 @@
+--- a/areal/trainer/ppo/actor.py
++++ b/areal/trainer/ppo/actor.py
+@@ -43,9 +43,12 @@
+     load_prompt_value_model,
+     prepare_ri_tbrm_batch,
+     prepare_sao_token_batch,
++    prepare_sao_token_clipped_value_batch,
+     ri_tbrm_packed_loss,
+     ri_tbrm_valid_sequence_count,
++    sao_clipped_value_loss,
+     sao_partition_loss,
++    sao_policy_ratio_clip_loss,
+     suffix_tbrm_loss,
+ )
+ 
+@@ -161,6 +164,16 @@
+             f"  reward_norm: {config.reward_norm if config.reward_norm else 'DISABLED (None)'}"
+         )
+         logger.info(f"  eps_clip: {config.eps_clip}")
++        if getattr(config, "sao_token_clipped_value", False):
++            logger.info(
++                "  sao_token_clipped_value: True "
++                f"weight={config.sao_value_loss_weight} "
++                f"eps_clip={config.sao_value_eps_clip} "
++                f"updates={config.sao_value_updates} "
++                f"ratio_eps={config.sao_value_ratio_eps} "
++                f"ratio_weight={config.sao_value_ratio_weight} "
++                f"ratio_max_log={config.sao_value_ratio_max_log}"
++            )
+         logger.info("=" * 70)
+ 
+     @trace_perf("ppo_actor.compute_logp", category="compute")
+@@ -258,7 +271,12 @@
+             attention = data["attention_mask"].bool()
+             loss_mask[:, :-1] *= attention[:, :-1] & attention[:, 1:]
+             loss_mask[:, -1] = 0
+-            data.update(prepare_sao_token_batch(
++            sao_prepare = (
++                prepare_sao_token_clipped_value_batch
++                if getattr(self.config, "sao_token_clipped_value", False)
++                else prepare_sao_token_batch
++            )
++            data.update(sao_prepare(
+                 data, self.value_model, loss_mask, reward_score, beta=self.kl_ctl
+             ))
+             data["loss_mask"] = loss_mask
+@@ -379,13 +397,24 @@
+             final_reward=data["tot_rewards"],
+         )
+         if self.config.sao_token:
+-            values = data["tbrm_v_reward"]
+-            correction = data["tbrm_u_prox"].float() - data["tbrm_u_ref"].float()
+-            stats.update(
+-                value_reward=values + self.kl_ctl * correction,
+-                residual_reward=values - data["tot_rewards"],
+-                u_grad=data["sao_u_grad"],
+-            )
++            if getattr(self.config, "sao_token_clipped_value", False):
++                old_value = data["sao_v_old"]
++                target_value = data["sao_v_target"]
++                stats.update(
++                    value_reward=old_value,
++                    residual_reward=old_value - target_value,
++                    value_target=target_value,
++                    value_above_one=(old_value > 1.0).float(),
++                    value_below_zero=(old_value < 0.0).float(),
++                )
++            else:
++                values = data["tbrm_v_reward"]
++                correction = data["tbrm_u_prox"].float() - data["tbrm_u_ref"].float()
++                stats.update(
++                    value_reward=values + self.kl_ctl * correction,
++                    residual_reward=values - data["tot_rewards"],
++                    u_grad=data["sao_u_grad"],
++                )
+         stats_tracker.stat(**stats, denominator="n_valid_tokens")
+ 
+         prompt_lens = data["attention_mask"].sum(-1) - data["loss_mask"].sum(-1)
+@@ -400,6 +429,21 @@
+             mask_no_eos_with_zero=self.config.mask_no_eos_with_zero,
+             eps_clip=self.config.eps_clip,
+         )
++        if getattr(self.config, "sao_token_clipped_value", False):
++            scalars.update(
++                sao_value_loss_weight=float(self.config.sao_value_loss_weight),
++                sao_value_eps_clip=float(self.config.sao_value_eps_clip),
++                sao_value_updates=int(self.config.sao_value_updates),
++                sao_value_ratio_eps=float(
++                    getattr(self.config, "sao_value_ratio_eps", 0.2)
++                ),
++                sao_value_ratio_weight=float(
++                    getattr(self.config, "sao_value_ratio_weight", 10.0)
++                ),
++                sao_value_ratio_max_log=float(
++                    getattr(self.config, "sao_value_ratio_max_log", 1.0)
++                ),
++            )
+         if self.config.c_clip is not None:
+             scalars["c_clip"] = self.config.c_clip
+             scalars["use_dual_clip"] = 1
+@@ -434,6 +478,52 @@
+             # Get current version for proximal approximation metrics
+             current_version = self.engine.get_version()
+ 
++            clipped_value_enabled = getattr(
++                self.config, "sao_token_clipped_value", False
++            )
++            value_loss_weight = (
++                float(getattr(self.config, "sao_value_loss_weight", 1.0))
++                if clipped_value_enabled
++                else 0.0
++            )
++            value_updates = (
++                int(getattr(self.config, "sao_value_updates", 2))
++                if clipped_value_enabled
++                else 0
++            )
++            if value_loss_weight == 0.0:
++                value_updates = 0
++            for k in range(value_updates):
++                for mb in mb_inputs.mbs:
++                    train_stat = self.engine.train_batch(
++                        mb,
++                        loss_fn=functools.partial(
++                            sao_value_only_loss_fn,
++                            beta=self.kl_ctl,
++                            eps_clip=float(
++                                getattr(self.config, "sao_value_eps_clip", 0.5)
++                            ),
++                            loss_weight=value_loss_weight,
++                            ratio_eps=float(
++                                getattr(self.config, "sao_value_ratio_eps", 0.2)
++                            ),
++                            ratio_weight=float(
++                                getattr(self.config, "sao_value_ratio_weight", 10.0)
++                            ),
++                            ratio_max_log=float(
++                                getattr(self.config, "sao_value_ratio_max_log", 1.0)
++                            ),
++                            stats_prefix=f"sao_value_u{k}",
++                        ),
++                        loss_weight_fn=lambda x: x["loss_mask"].count_nonzero(),
++                    )
++                    stats_tracker.scalar(
++                        **{
++                            f"sao_value_u{k}_{key}": float(val)
++                            for key, val in train_stat.items()
++                        }
++                    )
++
+             for mb in mb_inputs.mbs:
+                 train_stat = self.engine.train_batch(
+                     mb,
+@@ -452,6 +542,11 @@
+                         sapo_tau_neg=self.config.sapo_tau_neg,
+                         use_cispo_loss=self.config.use_cispo_loss,
+                         use_decoupled_loss=self.config.use_decoupled_loss,
++                        sao_value_beta=self.kl_ctl,
++                        sao_value_eps_clip=float(
++                            getattr(self.config, "sao_value_eps_clip", 0.5)
++                        ),
++                        sao_value_loss_weight=value_loss_weight,
+                     ),
+                     loss_weight_fn=lambda x: x["loss_mask"].count_nonzero(),
+                 )
+@@ -605,6 +700,87 @@
+     return loss
+ 
+ 
++def _sao_value_scalar_stats(
++    stats: dict[str, torch.Tensor], prefix: str
++) -> dict[str, float]:
++    mask = stats["valid"].bool()
++    n = float(mask.sum().clamp_min(1).item())
++    return {
++        f"{prefix}_loss": float((stats["loss"].detach() * mask).sum().item() / n),
++        f"{prefix}_clip_ratio": float(stats["clip_mask"].detach().float().sum().item() / n),
++        f"{prefix}_abs_delta_mean": float((stats["abs_delta"].detach() * mask).sum().item() / n),
++        f"{prefix}_value_new_mean": float((stats["v_new"].detach() * mask).sum().item() / n),
++        f"{prefix}_value_old_mean": float((stats["v_old"].detach() * mask).sum().item() / n),
++        f"{prefix}_value_target_mean": float((stats["target"].detach() * mask).sum().item() / n),
++    }
++
++
++def sao_value_only_loss_fn(
++    logprobs: torch.Tensor,
++    entropy: torch.Tensor,
++    input_data: dict,
++    log_partition: torch.Tensor,
++    beta: float,
++    eps_clip: float,
++    loss_weight: float,
++    ratio_eps: float = 0.2,
++    ratio_weight: float = 10.0,
++    ratio_max_log: float = 1.0,
++    stats_prefix: str = "sao_value_update",
++    vocab_min_logits: torch.Tensor | None = None,
++    vocab_max_logits: torch.Tensor | None = None,
++    vocab_mean_logits: torch.Tensor | None = None,
++    vocab_norm_logits: torch.Tensor | None = None,
++):
++    """Dedicated pure-U clipped value update constrained by policy ratio clip."""
++    del entropy, vocab_min_logits, vocab_max_logits
++    del vocab_mean_logits, vocab_norm_logits
++    loss, stats = sao_clipped_value_loss(
++        log_partition, input_data, beta=beta, eps_clip=eps_clip
++    )
++    scalar_stats = _sao_value_scalar_stats(stats, stats_prefix)
++    scalar_stats[f"{stats_prefix}_weighted_loss"] = (
++        float(loss_weight) * scalar_stats[f"{stats_prefix}_loss"]
++    )
++    total_loss = float(loss_weight) * loss
++    mask = input_data["loss_mask"].bool()
++    prox_logp = input_data.get("prox_logp")
++    if float(ratio_weight) > 0.0 and prox_logp is not None:
++        ratio_loss, ratio_stats = sao_policy_ratio_clip_loss(
++            logprobs,
++            prox_logp,
++            mask,
++            eps=ratio_eps,
++            max_log_violation=ratio_max_log,
++        )
++        n = float(mask.sum().clamp_min(1).item())
++        scalar_stats[f"{stats_prefix}_ratio_penalty"] = float(
++            ratio_loss.detach()
++        )
++        scalar_stats[f"{stats_prefix}_ratio_clip_frac"] = float(
++            (ratio_stats["clip_mask"] & mask).sum().item() / n
++        )
++        scalar_stats[f"{stats_prefix}_ratio_cap_frac"] = float(
++            (ratio_stats["cap_mask"] & mask).sum().item() / n
++        )
++        scalar_stats[f"{stats_prefix}_ratio_mean"] = float(
++            (ratio_stats["ratio"].detach() * mask).sum().item() / n
++        )
++        scalar_stats[f"{stats_prefix}_ratio_weighted_penalty"] = (
++            float(ratio_weight) * float(ratio_loss.detach())
++        )
++        total_loss = total_loss + float(ratio_weight) * ratio_loss
++    else:
++        scalar_stats[f"{stats_prefix}_ratio_penalty"] = 0.0
++        scalar_stats[f"{stats_prefix}_ratio_clip_frac"] = 0.0
++        scalar_stats[f"{stats_prefix}_ratio_cap_frac"] = 0.0
++        scalar_stats[f"{stats_prefix}_ratio_mean"] = 0.0
++        scalar_stats[f"{stats_prefix}_ratio_weighted_penalty"] = 0.0
++    scalar_stats[f"{stats_prefix}_total_loss"] = float(total_loss.detach())
++    stats_tracker.scalar(**scalar_stats)
++    return total_loss
++
++
+ def grpo_loss_fn(
+     logprobs: torch.Tensor,
+     entropy: torch.Tensor,
+@@ -627,6 +803,9 @@
+     vocab_mean_logits: torch.Tensor | None = None,
+     vocab_norm_logits: torch.Tensor | None = None,
+     log_partition: torch.Tensor | None = None,
++    sao_value_beta: float = 0.0,
++    sao_value_eps_clip: float = 0.5,
++    sao_value_loss_weight: float = 0.0,
+ ):
+     """Loss function for actor step, all inputs should be splitted into
+     pipeline micro batches, returns loss and logging stats."""
+@@ -713,6 +892,25 @@
+             raise RuntimeError("SAO token requires differentiable actor log partitions")
+         loss = loss + sao_partition_loss(log_partition, input_data)
+ 
++    if "sao_v_old" in input_data:
++        if log_partition is None:
++            raise RuntimeError(
++                "SAO token clipped value requires differentiable actor log partitions"
++            )
++        value_loss, value_stats = sao_clipped_value_loss(
++            log_partition,
++            input_data,
++            beta=sao_value_beta,
++            eps_clip=sao_value_eps_clip,
++        )
++        scalar_stats = _sao_value_scalar_stats(value_stats, "sao_value")
++        scalar_stats["sao_value_weighted_loss"] = (
++            float(sao_value_loss_weight) * scalar_stats["sao_value_loss"]
++        )
++        stats_tracker.scalar(**scalar_stats)
++        if sao_value_loss_weight != 0.0:
++            loss = loss + float(sao_value_loss_weight) * value_loss
++
+     # Joint Distillation KL Loss
+     teacher_logp = input_data.get("teacher_logp")
+     rkl_stat = None
+--- a/areal/api/cli_args.py
++++ b/areal/api/cli_args.py
+@@ -1574,6 +1574,40 @@
+         metadata={"help": "Optional RI-TBRM loss and frozen offline value baseline."},
+     )
+     sao_token: bool = False
++    sao_token_clipped_value: bool = field(
++        default=False,
++        metadata={
++            "help": "Use strict pure-U clipped value MSE for SAO token value training."
++        },
++    )
++    sao_value_loss_weight: float = field(
++        default=1.0,
++        metadata={"help": "Weight applied to the clipped pure-U SAO token value loss."},
++    )
++    sao_value_eps_clip: float = field(
++        default=0.5,
++        metadata={"help": "Old-value clip radius (reward units) for pure-U value loss."},
++    )
++    sao_value_updates: int = field(
++        default=2,
++        metadata={"help": "Number of dedicated pure-U value updates per actor batch."},
++    )
++    sao_value_ratio_eps: float = field(
++        default=0.2,
++        metadata={
++            "help": "Policy ratio clip radius for value-only updates: keep pi_theta/pi_old in [1-eps, 1+eps]."
++        },
++    )
++    sao_value_ratio_weight: float = field(
++        default=10.0,
++        metadata={"help": "Weight of the policy-ratio clip penalty in value-only updates."},
++    )
++    sao_value_ratio_max_log: float = field(
++        default=1.0,
++        metadata={
++            "help": "Per-token Huber cap on log-ratio violation in value-only ratio penalty."
++        },
++    )
+     ppo_n_minibatches: int = field(
+         default=4, metadata={"help": "Number of minibatches for each PPO update"}
+     )
+@@ -3352,6 +3386,23 @@
+                 raise ValueError("SAO token requires positive finite actor.kl_ctl (beta)")
+             if not self.actor.use_decoupled_loss or self.actor.prox_logp_method != PROX_LOGP_METHOD_RECOMPUTE:
+                 raise ValueError("SAO token requires decoupled PPO with recomputed log probabilities")
++            if self.actor.sao_token_clipped_value:
++                if not math.isfinite(self.actor.sao_value_loss_weight) or self.actor.sao_value_loss_weight < 0:
++                    raise ValueError("sao_value_loss_weight must be finite and >= 0")
++                if not math.isfinite(self.actor.sao_value_eps_clip) or self.actor.sao_value_eps_clip <= 0:
++                    raise ValueError("sao_value_eps_clip must be positive and finite")
++                if self.actor.sao_value_updates < 0:
++                    raise ValueError("sao_value_updates must be >= 0")
++                if not math.isfinite(self.actor.sao_value_ratio_eps) or not (
++                    0 < self.actor.sao_value_ratio_eps < 1
++                ):
++                    raise ValueError("sao_value_ratio_eps must be in (0, 1)")
++                if not math.isfinite(self.actor.sao_value_ratio_weight) or self.actor.sao_value_ratio_weight < 0:
++                    raise ValueError("sao_value_ratio_weight must be finite and >= 0")
++                if not math.isfinite(self.actor.sao_value_ratio_max_log) or self.actor.sao_value_ratio_max_log <= 0:
++                    raise ValueError("sao_value_ratio_max_log must be positive and finite")
++        elif self.actor.sao_token_clipped_value:
++            raise ValueError("sao_token_clipped_value requires actor.sao_token=true")
+         if self.actor.needs_log_partition:
+             if self.critic is not None:
+                 raise ValueError("SAO token and RI-TBRM require critic=null")
+--- a/areal/utils/saver.py
++++ b/areal/utils/saver.py
+@@ -3,6 +3,8 @@
+ 
+ import getpass
+ import os
++import re
++import shutil
+ from typing import TYPE_CHECKING
+ 
+ from transformers import PreTrainedTokenizerFast
+@@ -29,8 +31,29 @@
+             freq_step=config.freq_steps,
+             freq_sec=config.freq_secs,
+         )
++        # Actor and critic share one Saver instance.  Each checkpoint name needs
++        # its own frequency controller, otherwise the second save call each
++        # step advances the same counter and starves the first role.
++        self._freq_ctls: dict[str, timeutil.EpochStepTimeFreqCtl] = {}
+         self._async_mode = AsyncMode(config.mode)
+         self._managers: dict[str, AsyncCheckpointManager] = {}
++        try:
++            self.keep_last_checkpoints = max(
++                1, int(os.environ.get("AREAL_KEEP_LAST_CHECKPOINTS", "10"))
++            )
++        except ValueError:
++            self.keep_last_checkpoints = 10
++
++    def _freq_ctl_for(self, name: str) -> timeutil.EpochStepTimeFreqCtl:
++        ctl = self._freq_ctls.get(name)
++        if ctl is None:
++            ctl = timeutil.EpochStepTimeFreqCtl(
++                freq_epoch=self.config.freq_epochs,
++                freq_step=self.config.freq_steps,
++                freq_sec=self.config.freq_secs,
++            )
++            self._freq_ctls[name] = ctl
++        return ctl
+ 
+     @staticmethod
+     def get_save_root(
+@@ -90,10 +113,49 @@
+         return path
+ 
+     def state_dict(self):
+-        return self.freq_ctl.state_dict()
++        if not self._freq_ctls:
++            return {"default": self.freq_ctl.state_dict()}
++        return {name: ctl.state_dict() for name, ctl in self._freq_ctls.items()}
++
++    def _apply_configured_frequencies(self, ctl) -> None:
++        """Keep resume counters but honor current config's save cadence."""
++        ctl.epoch_ctl.frequency_steps = self.config.freq_epochs
++        ctl.step_ctl.frequency_steps = self.config.freq_steps
++        ctl.time_ctl.frequency_seconds = self.config.freq_secs
+ 
+     def load_state_dict(self, state_dict):
+-        self.freq_ctl.load_state_dict(state_dict)
++        if "epoch" in state_dict:
++            self.freq_ctl.load_state_dict(state_dict)
++            self._apply_configured_frequencies(self.freq_ctl)
++            return
++        for name, ctl_state in state_dict.items():
++            ctl = self._freq_ctl_for(name)
++            ctl.load_state_dict(ctl_state)
++            self._apply_configured_frequencies(ctl)
++
++    def _prune_old_checkpoints(self, name: str) -> None:
++        """Keep only the most recent ``keep_last_checkpoints`` HF snapshots."""
++        root = Saver.get_model_save_root(
++            self.config.experiment_name,
++            self.config.trial_name,
++            self.config.fileroot,
++            name,
++        )
++        entries = []
++        for entry in os.scandir(root):
++            if not entry.is_dir():
++                continue
++            match = re.search(r"globalstep(\d+)$", entry.name)
++            if match is None:
++                continue
++            entries.append((int(match.group(1)), entry.path))
++        entries.sort(key=lambda item: item[0], reverse=True)
++        for _, path in entries[self.keep_last_checkpoints :]:
++            try:
++                shutil.rmtree(path)
++                logger.info(f"Pruned old checkpoint {path}")
++            except OSError as exc:
++                logger.warning(f"Failed to prune old checkpoint {path}: {exc}")
+ 
+     @property
+     def is_async(self) -> bool:
+@@ -130,7 +192,7 @@
+         processor: AutoProcessor | None = None,
+         base_model_path: str | None = None,
+     ):
+-        if not self.freq_ctl.check(
++        if not self._freq_ctl_for(name).check(
+             epochs=int(step == self.ft_spec.steps_per_epoch - 1), steps=1
+         ):
+             return
+@@ -156,6 +218,8 @@
+                 base_model_path=base_model_path,
+             )
+             engine.save(meta)
++        if not self._should_use_async(engine):
++            self._prune_old_checkpoints(name)
+ 
+     def _async_save(
+         self,

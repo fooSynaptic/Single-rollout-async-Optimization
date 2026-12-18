@@ -1,0 +1,12 @@
+{
+  "corrected_first50": 0.41569374448483143,
+  "corrected_last50": 0.49959483616908484,
+  "eval_mean": 0.4963,
+  "rollout_first50": 0.39357559999999997,
+  "rollout_last50": 0.4517981999999999,
+  "steps": 500,
+  "task_first50": 0.3953136,
+  "task_last50": 0.45562400000000003,
+  "timeout_pct_last50": 8.26875,
+  "timeout_pct_overall": 7.2825
+}

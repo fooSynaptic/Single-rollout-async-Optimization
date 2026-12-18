@@ -46,5 +46,10 @@ data/
 wiki/
 docs/**
 !docs/20260725-math-hard-report.md
+!docs/ri-tbrm.md
+!docs/suffix-tbrm-261215.md
+!docs/sao-token-261216.md
 !docs/figures/
 !docs/figures/**
+!docs/experiments/
+!docs/experiments/**

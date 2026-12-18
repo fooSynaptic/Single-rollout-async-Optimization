@@ -1,7 +1,13 @@
 import pytest
 import torch
 
-from sao.tbrm import PromptMeanValue, prepare_sao_token_batch, sao_partition_loss
+from sao.tbrm import (
+    PromptMeanValue,
+    prepare_sao_token_batch,
+    prepare_sao_token_clipped_value_batch,
+    sao_clipped_value_loss,
+    sao_partition_loss,
+)
 
 
 class StateValues(torch.nn.Module):
@@ -132,3 +138,71 @@ def test_equal_policies_preserve_value_units():
     torch.testing.assert_close(result["advantages"], torch.tensor([[0., 0.75, 0.75, 0.]]))
     with pytest.raises(ValueError, match="action"):
         prepare_sao_token_batch(data, anchor, ~x.bool(), torch.tensor([1.]), beta=0.002)
+
+
+def test_clipped_value_batch_uses_pure_u_old_value_and_raw_reward_target():
+    beta = 0.2
+    mask = torch.tensor([[0, 1, 1, 0], [1, 1, 0, 0]], dtype=torch.bool)
+    attention = torch.ones(2, 4, dtype=torch.bool)
+    data = dict(
+        input_ids=torch.arange(8).reshape(2, 4),
+        attention_mask=attention,
+        prox_logp=torch.full((2, 4), -2.0),
+        ref_logp=torch.full((2, 4), -3.0),
+        tbrm_u_prox=torch.tensor([[0.0, 2.0, 4.0, 0.0], [1.0, 3.0, 0.0, 0.0]]),
+        tbrm_u_ref=torch.tensor([[0.0, 1.0, 1.0, 0.0], [1.0, 2.0, 0.0, 0.0]]),
+        loss_mask=mask,
+    )
+    anchor = StateValues(torch.full((2, 4), 0.25))
+    rewards = torch.tensor([1.0, 0.0])
+    result = prepare_sao_token_clipped_value_batch(
+        data, anchor, mask, rewards, beta=beta
+    )
+    assert "sao_u_grad" not in result
+    assert all(not x.requires_grad for x in result.values())
+    old_expected = torch.zeros(2, 4)
+    old_expected[0, 1] = 0.25 + beta * 1.0
+    old_expected[0, 2] = 0.25 + beta * 3.0
+    old_expected[1, 0] = 0.25 + beta * 0.0
+    old_expected[1, 1] = 0.25 + beta * 1.0
+    torch.testing.assert_close(result["sao_v_old"], old_expected)
+    torch.testing.assert_close(result["tbrm_v_reward"], torch.where(mask, 0.25, 0.0))
+    target_expected = torch.zeros(2, 4)
+    target_expected[0, 1:3] = 1.0
+    torch.testing.assert_close(result["sao_v_target"], target_expected)
+    torch.testing.assert_close(
+        result["advantages"], target_expected - old_expected
+    )
+    empty_row_mask = torch.tensor([[0, 1, 1, 0], [0, 0, 0, 0]], dtype=torch.bool)
+    with pytest.raises(ValueError, match="action"):
+        prepare_sao_token_clipped_value_batch(
+            data, anchor, empty_row_mask, rewards, beta=beta
+        )
+    with pytest.raises(ValueError, match="beta"):
+        prepare_sao_token_clipped_value_batch(data, anchor, mask, rewards, beta=0.0)
+
+
+def test_clipped_value_loss_matches_ppo_critic_clipping_and_gradient():
+    mask = torch.tensor([[1, 1]], dtype=torch.bool)
+    u = torch.tensor([[0.9, 0.5]], requires_grad=True)
+    data = dict(
+        loss_mask=mask,
+        tbrm_v_reward=torch.zeros(1, 2),
+        tbrm_u_ref=torch.zeros(1, 2),
+        sao_v_old=torch.full((1, 2), 0.5),
+        sao_v_target=torch.ones(1, 2),
+    )
+    loss, stats = sao_clipped_value_loss(u, data, beta=1.0, eps_clip=0.2)
+    # Token 0: new=0.9 -> clipped=0.7, clipped loss .09 > unclipped .01.
+    # Token 1: new=0.5 inside band; clipped == unclipped loss .25.
+    torch.testing.assert_close(loss, torch.tensor(0.17))
+    assert stats["clip_mask"].tolist() == [[True, False]]
+    torch.testing.assert_close(stats["raw_loss"], 0.13)
+    torch.testing.assert_close(stats["clipped_loss"], 0.17)
+    loss.backward()
+    torch.testing.assert_close(u.grad, torch.tensor([[0.0, -0.5]]))
+    with pytest.raises(ValueError, match="eps_clip"):
+        sao_clipped_value_loss(u, data, beta=1.0, eps_clip=0.0)
+    with pytest.raises(ValueError, match="sao_v_old"):
+        sao_clipped_value_loss(u, {"loss_mask": mask, "tbrm_v_reward": torch.zeros(1, 2),
+                                   "tbrm_u_ref": torch.zeros(1, 2)}, beta=1.0)

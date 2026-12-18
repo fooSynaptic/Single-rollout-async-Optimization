@@ -1,6 +1,6 @@
-# SAO token 1000-step experiments: frozen `V_SAO` and prompt `reward_ref` baselines
+# SAO / SAO-token 1000-step experiments: `V_SAO`, `reward_ref`, beta sweep, and standard SAO baseline
 
-Date: 2026-12-16
+Date: 2026-12-18
 
 Two `sao-token` baselines are supported in the current implementation:
 
@@ -50,7 +50,7 @@ Code paths:
 | Dataset | `data/gsm8k_hard` (7,500 prompts) |
 | Train steps | 1,000 |
 | Batch size | 160 prompts/step (G=1) |
-| $\beta$ (`kl_ctl`) | 0.002 |
+| $\beta$ (`kl_ctl`) | 0.002 (sao-token baseline), 0.02 (sao-token sweep), 0.0 (standard SAO) |
 | DIS | token-level mask, ratio $\in[0.3,5.0]$ |
 | PPO | decoupled, recomputed proximal logp, one minibatch |
 | GPUs | 2 × NVIDIA L20D |
@@ -65,7 +65,9 @@ reward reference $0.387367$ (the mean reference reward from the k=8 table).
 |---|---:|---:|---:|---:|---:|
 | Frozen `V_SAO`, old reward worker | step 826 | **0.514683** | 0.50398–0.52538 | 0.625 | 5 / 60,000 |
 | Frozen `V_SAO`, timeout fix | step 913 | **0.503433** | 0.49273–0.51414 | 0.500 | 1 / 60,000 |
-| Prompt `reward_ref` baseline | step 990 | **0.550000** | 0.53924–0.56076 | 0.875 | 2 / 60,000 |
+| Prompt `reward_ref` baseline, $\beta=0.002$ | step 990 | **0.550000** | 0.53924–0.56076 | 0.875 | 2 / 60,000 |
+| Prompt `reward_ref` baseline, $\beta=0.02$ | step 999 | **0.447000** | 0.43637–0.45763 | 0.125 | 7 / 60,000 |
+| Standard hard-SAO baseline (critic K=2) | step 999 | **0.635400** | 0.62521–0.64559 | 1.000 | 4 / 60,000 |
 
 The frozen `V_SAO` runs differ slightly in latest saved checkpoint (the saver
 interval was 7200 s; step 826 and step 913 were the latest HF actor saves) and
@@ -131,16 +133,100 @@ Fresh 1,000-step `sao-token` run with the per-prompt `reward_ref` baseline
 - Eval timeout: 2/60,000 (one on each GPU), reward errors 0; GPU0/1 elapsed
   399.0 s / 413.1 s (about 7 min wall).
 
-## Runtime comparison: `reward_ref` vs standard SAO baseline
+## Standard SAO baseline vs `reward_ref` beta=0.02 (2026-12-17/18)
+
+Both runs use `Qwen3-4B-Instruct-2507`, `gsm8k_hard` 7,500 prompts, batch 160,
+1,000 steps, DIS `[0.3, 5.0]`, `flex_attention`, XCCL, the fixed reward worker,
+checkpoint frequency 500 steps and latest-10 HF checkpoint retention.
+
+- **Standard SAO**: G=1, critic K=2 per batch, actor `kl_ctl=0.0`, critic Adam
+  lr 5e-6, clipped value loss `eps_clip=0.5`.
+- **`sao-token` reward_ref beta=0.02**: `kl_ctl=0.02`, per-prompt baseline from
+  `value_mean_reward_k8_beta0p02.pt` (metadata beta 0.02, fallback reward_ref
+  0.387367), no critic, one actor update per batch.
+
+### Final K=8 evaluation
+
+| Run | Checkpoint | Mean reward | 95% CI | Median prompt mean | Eval timeouts | Eval time (GPU max) |
+|---|---:|---:|---:|---:|---:|---:|
+| Standard SAO baseline | step 999 | **0.635400** | 0.62521–0.64559 | 1.000 | 4 / 60,000 | 364.5 s |
+| `sao-token` reward_ref beta=0.02 | step 999 | **0.447000** | 0.43637–0.45763 | 0.125 | 7 / 60,000 | 474.2 s |
+
+Per-prompt K=8 mean reward distribution:
+
+| Correct out of 8 | Prompt mean | Standard SAO prompts (%) | `reward_ref` beta=0.02 prompts (%) |
+|---:|---:|---:|---:|
+| 0/8 | 0.000 | 2,181 (29.080%) | 3,488 (46.507%) |
+| 1/8 | 0.125 | 196 (2.613%) | 319 (4.253%) |
+| 2/8 | 0.250 | 127 (1.693%) | 208 (2.773%) |
+| 3/8 | 0.375 | 110 (1.467%) | 114 (1.520%) |
+| 4/8 | 0.500 | 123 (1.640%) | 96 (1.280%) |
+| 5/8 | 0.625 | 150 (2.000%) | 129 (1.720%) |
+| 6/8 | 0.750 | 210 (2.800%) | 123 (1.640%) |
+| 7/8 | 0.875 | 382 (5.093%) | 208 (2.773%) |
+| 8/8 | 1.000 | 4,021 (53.613%) | 2,815 (37.533%) |
+
+### Training curves and response length (100-step windows)
+
+| Steps | SAO task reward | SAO response len | beta=0.02 task reward | beta=0.02 response len | SAO timeouts | beta=0.02 timeouts |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1–100 | 0.4125 | 416.2 | 0.4020 | 423.4 | 3 | 3 |
+| 101–200 | 0.4810 | 380.2 | 0.4109 | 422.5 | 1 | 2 |
+| 201–300 | 0.5489 | 336.4 | 0.4191 | 420.3 | 1 | 1 |
+| 301–400 | 0.5857 | 309.9 | 0.4246 | 419.7 | 0 | 5 |
+| 401–500 | 0.6052 | 288.2 | 0.4317 | 418.4 | 0 | 3 |
+| 501–600 | 0.6156 | 272.0 | 0.4360 | 418.9 | 0 | 0 |
+| 601–700 | 0.6234 | 273.1 | 0.4350 | 418.4 | 0 | 2 |
+| 701–800 | 0.6304 | 251.2 | 0.4381 | 418.1 | 1 | 1 |
+| 801–900 | 0.6339 | 238.5 | 0.4450 | 417.4 | 0 | 1 |
+| 901–1000 | 0.6360 | 238.4 | 0.4491 | 415.3 | 0 | 0 |
+
+Additional curve diagnostics:
+
+- **Standard SAO**: first-50 task reward 0.3986, last-50 0.6360, best sliding
+  50-step mean 0.6424 (steps 949–998); response length first-50 422.7, last-50
+  238.4, sliding 50-step minimum 234.6 (818–867), final step 224.1 tokens.
+  Critic old/new/target value averages stayed tightly aligned and rose from
+  ~0.34/0.32 at early steps to ~0.51/0.51 at steps 901–1000; critic loss
+  dropped from 0.245 to ~0.031. Training timeouts: **6/160,000 = 0.00375%**,
+  all 30 s; 60 s API timeouts 0; eval timeouts 4/60,000, reward errors 0.
+- **`sao-token` reward_ref beta=0.02**: first-50 task reward 0.3993, last-50
+  0.4514, best sliding 50-step mean 0.4542 (949–998); response length first-50
+  424.4, last-50 415.1, sliding 50-step minimum 414.1 (937–986), final step
+  422.4 tokens. Value reward stayed ~0.308–0.312 from steps 1–800 and ended at
+  0.300 in 901–1000, while task reward only rose slowly from 0.402 to 0.449.
+  Training timeouts: **18/160,000 = 0.01125%**, all 30 s; 60 s API timeouts 0;
+  training/log errors 0. Final K=8 eval mean **0.447000** (95% CI
+  0.43637–0.45763), median prompt mean 0.125, 7/60,000 eval timeouts
+  (GPU0 1, GPU1 6), reward errors 0, GPU max elapsed 474.2 s.
+
+Artifacts in the local workspace:
+
+- Standard SAO: `outputs/sao_baseline_batch160_1000steps/reward_curve.png`,
+  `reward_curve.csv`, `runtime.json`; eval:
+  `outputs/final_eval_sao_baseline_batch160_1000steps_step999_k8/per_prompt_reward_summary.json`.
+- beta=0.02 `sao-token`: `outputs/sao_token_rewardref_beta0p02_batch160_1000steps/reward_curve.png`,
+  `reward_curve.csv`, `reward_curve_summary.json`, `runtime.json`; eval:
+  `outputs/final_eval_sao_token_rewardref_beta0p02_batch160_1000steps_step999_k8/`.
+
+## Runtime comparison
 
 | Task | Training start (UTC) | Training end (UTC) | AReaL training elapsed | Eval wall time | Final K=8 reward |
 |---|---|---|---:|---:|---:|
-| `sao-token` + `reward_ref` baseline | 2026-12-16 12:36:32 | 2026-12-16 16:46:22 | 14,827.01 s (4 h 7 m 7 s)† | ~7 min | **0.550000** |
-| Standard hard-SAO baseline (G=1, critic K=2, DIS) | 2026-12-17 09:51:43 | running | pending | pending | pending |
+| `sao-token` + `reward_ref` beta=0.002 | 2026-12-16 12:36:32 | 2026-12-16 16:46:22 | 14,827.01 s (4 h 7 m 7 s)† | ~7 min | **0.550000** |
+| Standard hard-SAO baseline (G=1, critic K=2, DIS) | 2026-12-17 12:09:31 | 2026-12-17 18:32:16 | 22,758.96 s (6 h 19 m 19 s) | ~6.1 min | **0.635400** |
+| `sao-token` + `reward_ref` beta=0.02 | 2026-12-17 18:33:12 | 2026-12-17 22:45:51 | 14,948.70 s (4 h 9 m 9 s) | ~7.9 min (474.2 s) | **0.447000** |
 
 The standard SAO comparison task uses the same model, `gsm8k_hard` 7,500
 prompts, batch 160, 1,000 steps, DIS `[0.3, 5.0]`, `flex_attention`, XCCL weight
 updates, and the fixed reward worker; its config follows
-`configs/phase2_hard_sao.yaml` (actor `kl_ctl=0.0`, critic K=2) and saves
-checkpoints at steps 500 and 1,000. Its runtime and final evaluation will be
-recorded here once complete.
+`configs/phase2_hard_sao.yaml` (actor `kl_ctl=0.0`, critic K=2). A first attempt
+stopped at step 249 when the shared CPFS filled up (`No space left on device`);
+after removing disposable optimizer recover checkpoints, the run was restarted
+from scratch. Checkpoint saving is restored to every 500 steps for actor,
+critic, and recover checkpoints; older HF checkpoints are pruned automatically
+to retain only the newest 10 snapshots (latest restart: 12:09:31 UTC). It
+completed 1000 steps at 18:32:16 UTC with checkpoint step 999 and final K=8
+eval reward 0.6354. The beta=0.02 `sao-token` run used the same save frequency
+and retention policy and completed 1000 steps at 22:45:51 UTC (checkpoint step
+999).

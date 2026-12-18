@@ -10,6 +10,7 @@ PATCHES=(
   "$ROOT/patches/areal-sao.patch"
   "$ROOT/patches/areal-ri-tbrm-fixes.patch"
   "$ROOT/patches/areal-sao-token.patch"
+  "$ROOT/patches/areal-sao-token-clipped-u.patch"
 )
 INSTALL="${INSTALL:-0}"
 INFERENCE_BACKEND="${INFERENCE_BACKEND:-vllm}"
@@ -63,6 +64,11 @@ elif grep -q "sao_token_advantages" "$AREAL_ROOT/areal/trainer/ppo/actor.py"; th
   exit 1
 else
   apply_patch "${PATCHES[2]}"
+fi
+if grep -q "prepare_sao_token_clipped_value_batch" "$AREAL_ROOT/areal/trainer/ppo/actor.py"; then
+  echo "SAO token clipped-U patch already applied: ${PATCHES[3]}"
+else
+  apply_patch "${PATCHES[3]}"
 fi
 
 if [[ "$INSTALL" == "1" ]]; then

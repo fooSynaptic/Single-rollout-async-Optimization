@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import tempfile
 from collections.abc import Mapping, Sequence
@@ -618,6 +619,128 @@ def prepare_sao_token_batch(
     }
 
 
+@torch.no_grad()
+def _sao_token_anchor_values(
+    data: Mapping[str, torch.Tensor],
+    value_model: nn.Module,
+    mask: torch.Tensor,
+    *,
+    beta: float,
+) -> torch.Tensor:
+    """Return frozen reward-unit anchor values broadcast/masked over actions."""
+    attention = data["attention_mask"].bool()
+    if isinstance(value_model, (PromptMeanValue, PromptValueModel)):
+        original_response = data["loss_mask"].bool() & attention
+        prompt_mask = attention & ~original_response
+        raw_values = value_model(data["input_ids"], prompt_mask).float()
+        if raw_values.ndim != 1:
+            raise ValueError("prompt-level value model must return one value per prompt")
+        values = (float(beta) * raw_values)[:, None].expand_as(mask.float())
+    else:
+        values = _frozen_values(value_model, data["input_ids"], attention)
+    return values.masked_fill(~mask, 0)
+
+
+@torch.no_grad()
+def prepare_sao_token_clipped_value_batch(
+    data: Mapping[str, torch.Tensor],
+    value_model: nn.Module,
+    loss_mask: torch.Tensor,
+    reward_score: torch.Tensor,
+    *,
+    beta: float,
+) -> dict[str, torch.Tensor]:
+    """Prepare strict pure-U expert value targets and old-value anchors.
+
+    The value is parameterized without a canceling local log-ratio term::
+
+        V_theta(s_t) = reward_ref(x) + beta * (U_theta(s_t) - U_ref(s_t))
+
+    ``sao_v_old`` is computed from the proximal forward pass available at the
+    start of the batch and stays fixed as the clipping anchor for all value
+    updates in that batch. Policy advantages use ``target - sao_v_old``.
+    """
+    mask = loss_mask.bool()
+    if not mask.any(dim=1).all():
+        raise ValueError("SAO token requires at least one action per trajectory")
+    if not math.isfinite(float(beta)) or float(beta) <= 0:
+        raise ValueError("SAO token requires a positive finite beta")
+    anchor = _sao_token_anchor_values(data, value_model, mask, beta=float(beta))
+    correction = data["tbrm_u_prox"].float() - data["tbrm_u_ref"].float()
+    v_old = (anchor + float(beta) * correction).masked_fill(~mask, 0)
+    target = (
+        reward_score.float()
+        .reshape(-1, 1)
+        .expand_as(mask.float())
+        .masked_fill(~mask, 0)
+    )
+    advantages = target - v_old
+    ratio = (data["prox_logp"].float() - data["ref_logp"].float()).masked_fill(
+        ~mask, 0
+    )
+    return {
+        "advantages": advantages,
+        "tbrm_v_reward": anchor,
+        "sao_v_old": v_old,
+        "sao_v_target": target,
+        "kl_rewards": -float(beta) * ratio,
+        "tot_rewards": target,
+    }
+
+
+def sao_clipped_value_loss(
+    log_partition: torch.Tensor,
+    input_data: Mapping[str, torch.Tensor],
+    *,
+    beta: float,
+    eps_clip: float = 0.5,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """SAO critic-style clipped value MSE for pure-U SAO token values.
+
+    New value: ``reward_ref + beta * (U_theta - U_ref)``.
+    Old value: fixed ``sao_v_old`` from the proximal forward at batch start.
+    The clipped value is clipped around the old anchor, and the loss is the
+    max of unclipped and clipped squared errors (same as PPO critic clipping).
+    """
+    mask = input_data["loss_mask"].bool()
+    if log_partition is None:
+        raise RuntimeError("SAO token clipped value loss requires log_partition")
+    if not math.isfinite(float(eps_clip)) or float(eps_clip) <= 0:
+        raise ValueError("eps_clip must be positive and finite")
+    if "sao_v_old" not in input_data or "sao_v_target" not in input_data:
+        raise ValueError("SAO token clipped value loss requires sao_v_old/sao_v_target")
+    anchor = input_data["tbrm_v_reward"].detach().float()
+    u_ref = input_data["tbrm_u_ref"].detach().float()
+    v_old = input_data["sao_v_old"].detach().float().masked_fill(~mask, 0)
+    target = input_data["sao_v_target"].detach().float().masked_fill(~mask, 0)
+    if log_partition.shape != mask.shape:
+        raise ValueError("log_partition and loss_mask must be aligned")
+    v_new = anchor + float(beta) * (log_partition.float() - u_ref)
+    v_new = v_new.masked_fill(~mask, 0)
+    delta = (v_new - v_old).clamp(-float(eps_clip), float(eps_clip))
+    v_clipped = v_old + delta
+    loss_unclipped = (v_new - target).square()
+    loss_clipped = (v_clipped - target).square()
+    loss_tokens = torch.maximum(loss_unclipped, loss_clipped).masked_fill(~mask, 0)
+    denom = mask.sum().clamp_min(1)
+    loss = loss_tokens.sum() / denom
+    with torch.no_grad():
+        clip_mask = (loss_clipped > loss_unclipped) & mask
+        stats = {
+            "valid": mask,
+            "loss": loss_tokens.detach(),
+            "clip_mask": clip_mask,
+            "v_new": v_new.detach(),
+            "v_old": v_old.detach(),
+            "v_clipped": v_clipped.detach(),
+            "target": target.detach(),
+            "abs_delta": (v_new - v_old).abs().detach(),
+            "raw_loss": float((loss_unclipped[mask].sum() / denom).detach()),
+            "clipped_loss": float((loss_clipped[mask].sum() / denom).detach()),
+        }
+    return loss, stats
+
+
 def sao_partition_loss(
     log_partition: torch.Tensor,
     input_data: Mapping[str, torch.Tensor],
@@ -974,10 +1097,12 @@ __all__ = [
     "load_prompt_value_model",
     "prepare_ri_tbrm_batch",
     "prepare_sao_token_batch",
+    "prepare_sao_token_clipped_value_batch",
     "prompt_features",
     "ri_tbrm_components",
     "ri_tbrm_packed_loss",
     "ri_tbrm_valid_sequence_count",
+    "sao_clipped_value_loss",
     "sao_partition_loss",
     "suffix_tbrm_loss",
     "tbrm_log_partition",
